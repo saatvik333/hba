@@ -1,6 +1,6 @@
 [package]
 name = "hba"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Let coding agents use your running browser (Helium, Chrome or Brave): your logins, their own tabs, DevTools and extensions"
