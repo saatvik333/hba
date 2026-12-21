@@ -27,5 +27,8 @@ in `Cargo.toml`, which CI checks with `cargo +1.89.0 check`.
   run the live suite with it. The script also rewrites `tests/fixtures/playwright-yaml-quoting.json`
   and the version in `NOTICE`; commit them together.
 - Never share logs, HAR files or screenshots from a real profile; use a fixture page.
+- README diagrams live in `docs/assets/` as static light/dark flat SVGs (no scripts, gradients, or drop shadows).
+
+See also: [Code of Conduct](CODE_OF_CONDUCT.md), [Security Policy](SECURITY.md), and [Changelog](CHANGELOG.md).
 
 Contributions are under the project's Apache-2.0 license.

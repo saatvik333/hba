@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: GitHub Discussions
+    url: https://github.com/saatvik333/hba/discussions
+    about: Ask questions, share workflows, or discuss ideas before opening an issue.
+  - name: Security Advisory
+    url: https://github.com/saatvik333/hba/security/advisories/new
+    about: Report a security vulnerability privately.

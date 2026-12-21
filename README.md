@@ -1,54 +1,82 @@
-# hba
+<div align="center">
 
-**Let coding agents use your real browser: your logins, their own tabs.**
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-light.svg">
+  <img alt="hba: your real browser with agent tabs isolated in an hba tab group" src="docs/assets/hero-light.svg" width="100%">
+</picture>
 
-[![Release](https://img.shields.io/github/v/release/saatvik333/hba)](https://github.com/saatvik333/hba/releases/latest)
-[![CI](https://github.com/saatvik333/hba/actions/workflows/ci.yml/badge.svg)](https://github.com/saatvik333/hba/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Linux-lightgrey)](#requirements)
+<br><br>
 
-Most browser tools for coding agents launch a fresh, logged-out Chromium instance, burn thousands of tokens loading MCP tool schemas, and move the cursor like a script. `hba` connects straight to the Chromium browser you already have open ([Helium](https://helium.computer/), Chrome, Chromium, Brave, Edge, Vivaldi, or Opera). Your agent works with your existing profiles and active sessions inside its own background tabs, while your tabs stay untouched.
+[![Release](https://img.shields.io/github/v/release/saatvik333/hba?style=flat-square&color=2563EB)](https://github.com/saatvik333/hba/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/saatvik333/hba/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/saatvik333/hba/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-0D9488?style=flat-square)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-1.89%2B-475569?style=flat-square)](Cargo.toml)
+[![Platform](https://img.shields.io/badge/platform-Linux-475569?style=flat-square)](#requirements)
 
-```sh
-hba open github.com/notifications     # opens a background tab in your profile: t5 https://github.com/notifications "Notifications"
-hba snap -i -c                        # compact interactive tree with refs: - link "Inbox" [ref=e12]
-hba click e12 -d                      # real mouse click; prints only what changed (URL, popups, dialogs, errors, diff)
-hba fill 'internal:label="Search"i' 'is:open' --submit
-hba close                             # closes the session's tabs and removes the hba tab group
-```
+<p><strong>Let coding agents use your real browser: your logins, their own tabs.</strong></p>
 
-## Why hba
+<p>
+  <a href="#install">Install</a> &nbsp;&middot;&nbsp;
+  <a href="#benchmarks">Benchmarks</a> &nbsp;&middot;&nbsp;
+  <a href="#workflows">Workflows</a> &nbsp;&middot;&nbsp;
+  <a href="#safety-for-real-profiles">Safety</a> &nbsp;&middot;&nbsp;
+  <a href="#commands">Commands</a> &nbsp;&middot;&nbsp;
+  <a href="docs/architecture.md">Docs</a>
+</p>
 
-A single 5.4 MiB Rust binary (`client` + persistent single-threaded `daemon`) keeps one DevTools WebSocket warm, so commands run in milliseconds without Node, Python, or a second browser process.
+</div>
 
-### Real browser, strict boundaries
+`hba` is a single 5.4 MiB Rust binary that connects straight to the Chromium browser you already have open ([Helium](https://helium.computer/), Chrome, Chromium, Brave, Edge, Vivaldi, or Opera). Your coding agent reuses your existing profiles and signed-in sessions inside its own background tabs, while your tabs stay untouched.
 
-`hba` attaches over a loopback DevTools port only after reading `/proc/net/tcp*` and `/proc/PID/fd` to verify that the port listens on loopback alone and belongs to your browser process and UID. Each agent runs in its own session (`-s NAME`), owns only the tabs it opens, and places them in a per-window `hba` tab group that disappears when the session ends. Your own tabs fail with `not in session` unless you hand one over with `hba tab use t42`, and `hba tab release` gives it back untouched.
+<br>
 
-### Built for real-profile safety
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <b>Your real browser and logins</b><br>
+      No fresh, logged-out Chromium process to spawn or sign into. Works across Helium, Chrome, Chromium, Brave, Edge, Vivaldi, and Opera with zero Node or Python runtime.
+    </td>
+    <td width="50%" valign="top">
+      <b>Strict tab isolation</b><br>
+      Each agent session (<code>-s NAME</code>) owns only the tabs it opens inside a per-window <code>hba</code> tab group. Your own tabs return <code>not in session</code> unless you hand one over with <code>tab use</code>.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <b>Opt-in real-profile guardrails</b><br>
+      Enforce <code>allowed_domains</code>, <code>blocked_domains</code>, and <code>deny_commands</code> before anything runs. Wrap untrusted page text with <code>--boundaries</code> and resolve secrets in the client via <code>--env VAR</code>.
+    </td>
+    <td width="50%" valign="top">
+      <b>Fast execution, lean context</b><br>
+      A warm daemon keeps one DevTools WebSocket open. Reads take 2 to 3 ms, <code>snap -i -c</code> cuts interactive trees by 45%, <code>read</code> cuts full snapshots by 81%, and <code>--no-settle</code> drops <code>fill</code> to 5 ms and <code>click</code> to 49 ms.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <b>Human input, zero page globals</b><br>
+      Actions dispatch trusted CDP events with curved mouse paths, off-center targets, and human keystroke timing on websites. Playwright's pinned page engine runs in an isolated world with <code>Runtime.enable</code> off by default.
+    </td>
+    <td width="50%" valign="top">
+      <b>Full DevTools and extension workbench</b><br>
+      Console and error logs, network capture with mocks and HAR export, traces, CPU profiles, heap snapshots, coverage, web vitals, <code>shot --diff</code>, and unpacked extension reload, logs, storage, and popup tabs.
+    </td>
+  </tr>
+</table>
 
-Driving a signed-in browser demands explicit guardrails. Everything is opt-in so zero-config use stays fast:
+## Benchmarks
 
-- `allowed_domains` and `blocked_domains` filter navigations and `Document` requests before the browser loads them.
-- `deny_commands` blocks risky commands such as `cdp`, `cookies`, or `state`, including inside `hba run` batch scripts.
-- `--boundaries` (`content_boundaries = true`) wraps page-derived text in random-nonce markers to separate untrusted page content from agent instructions.
-- `fill --env VAR` and `type --env VAR` resolve credentials inside the short-lived client process so secrets stay out of command history and logs.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmarks-light.svg">
+  <img alt="Benchmark charts comparing hba against agent-browser, playwright-cli, playwright-mcp, chrome-devtools-mcp, and browser-use" src="docs/assets/benchmarks-light.svg" width="100%">
+</picture>
 
-### Fast on latency, light on context
+<sub>Measured on Linux against headless Helium 0.22.4.1 (Chromium 158), 3 runs of 30 rounds per command, with <code>o200k_base</code> token counts. Every tool drove the same browser and fixture pages as an agent does (one CLI call or one MCP tool call per step).</sub>
 
-Warm `get url`, `text`, and `js` finish in 2 to 3 ms; `hba read` extracts clean article markdown in 4 to 7 ms while cutting full page snapshots by 81% (`shop.html` fixture); `snap -i -c` drops headings and broad landmarks to cut interactive snapshots by 45%; and `--no-settle` drops warm `click` to 49 ms and `fill` to 5 ms when chaining steps. Output stays bounded and spills long results to temporary files that expire after 24 hours.
-
-### Human-paced on websites, invisible to page scripts
-
-Clicks, typing, and single-choice `select` dispatch trusted CDP input events with curved mouse trajectories, off-center targets, and human keystroke timing on websites (instant on localhost and local files). Playwright's pinned page engine runs inside an isolated world with zero globals in the page heap, and `Runtime.enable` stays off on websites unless you explicitly run `hba console --on` or `hba js --world`.
-
-### Full DevTools and extension workbench
-
-Every session gets console and error capture, a network log with response bodies, request blocking and mocking, HAR recording, Chrome performance traces, CPU profiles, heap snapshots, JS/CSS coverage, web vitals, pixel-diff screenshots (`shot --diff`), device/network/geo emulation, cookies, storage, and Playwright storage-state import/export. Extension developers can load, reload, remove, inspect logs and errors, read `chrome.storage`, open popups as tabs, and evaluate inside service workers or content-script worlds from the shell.
-
-## How it compares
-
-Measured on Linux against headless Helium 0.22.4.1 (Chromium 158) across 3 runs of 30 rounds per command with `o200k_base` token counts. Every tool drove the same browser and fixture pages as an agent does (one CLI call or one MCP tool call per step).
+<details>
+<summary><b>Full comparison table and v0.3.0 measurements</b></summary>
+<br>
 
 | Metric | hba | agent-browser | playwright-cli | playwright-mcp | chrome-devtools-mcp | browser-use |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -61,7 +89,13 @@ Measured on Linux against headless Helium 0.22.4.1 (Chromium 158) across 3 runs 
 | Curved mouse moves before click | **6** (off-center) | 1 (center) | 1 (center) | 1 (center) | 1 (center) | 0 (center) |
 | Globals injected into page | **None** | None | None | None | 4 globals | None (mutates title) |
 
-In v0.3.0 on the same headless Helium fixture (`shop.html`), `--no-settle` brings warm `click` from 157 ms to **49 ms** and `fill` from 112 ms to **5 ms**, `snap -i -c` cuts interactive snapshots from 13,856 to **7,650 chars**, `hba read` extracts readable text in **5,137 chars** (down from 27,623 full snapshot chars), and [skill/SKILL.md](skill/SKILL.md) shrunk another 11.7% (7,042 bytes).
+In v0.3.0 on the same headless Helium fixture (`shop.html`):
+- `--no-settle` brings warm `click` from 157 ms to **49 ms** and `fill` from 112 ms to **5 ms**.
+- `snap -i -c` cuts interactive snapshots from 13,856 to **7,650 chars** (-45%).
+- `hba read` extracts readable text in **5,137 chars**, down from 27,623 full snapshot chars (-81%).
+- [skill/SKILL.md](skill/SKILL.md) shrunk another 11.7% (7,042 bytes).
+
+</details>
 
 ## Install
 
@@ -69,7 +103,7 @@ In v0.3.0 on the same headless Helium fixture (`shop.html`), `--no-settle` bring
 
 Paste this into Claude Code, Codex, omp, or any shell-capable agent:
 
-```
+```text
 Fetch and follow the instructions at https://raw.githubusercontent.com/saatvik333/hba/main/AGENT-SETUP.md to set up hba for me.
 ```
 
@@ -100,16 +134,16 @@ mkdir -p ~/.agents/skills && ln -sfn "$PWD/skill" ~/.agents/skills/hba
 
 ## Workflows
 
-### Fast research and form submission
+### Fast research and navigation
 
 ```sh
 hba --no-settle open https://news.ycombinator.com
-hba read --max 6000                       # clean markdown-like text, no nav or boilerplate
+hba read --max 6000                       # clean article text, no nav or boilerplate
 hba --no-settle click 'text=Past' -d      # instant click + snapshot diff
 hba close
 ```
 
-### Visual regression check in two commands
+### Visual regression diff in two commands
 
 ```sh
 hba open http://localhost:3000/pricing
@@ -125,22 +159,53 @@ export HBA_ALLOWED_DOMAINS="github.com,*.github.com"
 export HBA_DENY_COMMANDS="cdp,cookies,state"
 hba --boundaries open https://github.com/settings/tokens
 hba fill 'internal:label="Note"i' --env TOKEN_NOTE
-hba close --keep                          # leave the tab open for you, out of the hba group
+hba close --keep                          # leave the tab open for you, outside the hba group
 ```
+
+## Safety for real profiles
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg">
+  <img alt="hba architecture: coding agent to hba CLI and daemon, through /proc loopback verification, into your real browser" src="docs/assets/architecture-light.svg" width="100%">
+</picture>
+
+<br>
+
+- **Loopback verification**: `hba` reads `/proc/net/tcp*` and `/proc/PID/fd` to verify that the DevTools port listens on loopback only and belongs to your browser process and UID.
+- **Domain rules**: `allowed_domains` and `blocked_domains` filter navigations and `Document` requests before the browser loads them.
+- **Command policy**: `deny_commands` blocks risky commands such as `cdp`, `cookies`, or `state`, including inside `hba run` batch scripts.
+- **Prompt boundaries**: `--boundaries` (or `content_boundaries = true`) wraps page-derived text in random-nonce markers to separate untrusted page content from agent instructions.
+- **Client-side secrets**: `fill --env VAR` and `type --env VAR` resolve credentials in the short-lived client process so secret values stay out of shell history and logs.
+
+All policy controls are opt-in so zero-config use stays fast.
 
 ## Requirements
 
 - Linux (endpoint verification reads `/proc`).
-- A Chromium 150 or newer browser with loopback remote debugging:
-  - **Helium (default, recommended)**: add `--remote-debugging-port=9222` to `~/.config/helium-browser-flags.conf` and restart Helium.
-  - **Google Chrome**: set `browser = "chrome"` in `~/.config/hba/config.toml`. Chrome 136+ ignores `--remote-debugging-port` on its default profile, so turn on "Allow remote debugging for this browser instance" at `chrome://inspect/#remote-debugging` (approval mode). Click Allow once when `hba` connects; the daemon holds one pending request without stacking dialogs and stays alive while connected. Chrome displays its "controlled by automated test software" bar while connected (`navigator.webdriver` stays false). With a separate `--user-data-dir`, Chrome still accepts `--remote-debugging-port` on that command line.
-  - **Chromium, Brave, Edge, Vivaldi, Opera, or `auto`**: set `browser = "auto"` (prefers a running browser with a live DevTools port, then the first installed binary) or name the browser directly. Custom Chromium forks can set `process` / `HBA_PROCESS`. Defaults for Chromium, Brave, Edge, Vivaldi, and Opera follow standard Linux paths and are untested outside Helium and Chrome.
+- Chromium 150 or newer with loopback remote debugging.
+- **Helium (default, recommended)**: add `--remote-debugging-port=9222` to `~/.config/helium-browser-flags.conf` and restart Helium.
+
+<details>
+<summary><b>Chrome approval mode and other Chromium browsers</b></summary>
+<br>
+
+- **Google Chrome**: set `browser = "chrome"` in `~/.config/hba/config.toml`. Chrome 136+ ignores `--remote-debugging-port` on its default profile, so turn on "Allow remote debugging for this browser instance" at `chrome://inspect/#remote-debugging` (approval mode). Click Allow once when `hba` connects; the daemon holds one pending request without stacking dialogs and stays alive while connected. Chrome displays its "controlled by automated test software" bar while connected (`navigator.webdriver` stays false). With a separate `--user-data-dir`, Chrome still accepts `--remote-debugging-port` on that command line.
+- **Chromium, Brave, Edge, Vivaldi, Opera, or `auto`**: set `browser = "auto"` (prefers a running browser with a live DevTools port, then the first installed binary) or name the browser directly. Custom Chromium forks can set `process` / `HBA_PROCESS`. Defaults for Chromium, Brave, Edge, Vivaldi, and Opera follow standard Linux paths and are untested outside Helium and Chrome.
 
 `hba doctor` diagnoses the active mode and prints the exact fix when anything is missing. See [docs/configuration.md](docs/configuration.md#endpoint) for details.
+
+</details>
 
 ## Commands
 
 Run `hba --help` or `hba COMMAND --help` for full flags. A `TARGET` is a ref from the latest `snap` (`e5`, or `f1e3` inside an iframe) or any Playwright selector (`'#id'`, `'text=Save'`, `'role=button[name="Save"]'`, `'internal:label="Email"i'`, `'xpath=//a'`).
+
+Global flags: `-s/--session`, `-p/--profile`, `-T/--tab`, `--json`, `--timeout`, `--no-settle`, `--boundaries`. Exit code `1` means the command failed (errors usually name the next command to run); exit code `2` means bad usage.
+
+<details>
+<summary><b>Full command reference</b></summary>
+<br>
 
 | Area | Commands |
 | --- | --- |
@@ -155,21 +220,17 @@ Run `hba --help` or `hba COMMAND --help` for full flags. A `TARGET` is a ref fro
 | Escape hatches | `js`, `cdp`, `run` (batch commands in one call) |
 | Browser and daemon | `browser launch/restart/endpoint`, `daemon status/stop`, `doctor` |
 
-Global flags work on every command: `-s/--session`, `-p/--profile`, `-T/--tab`, `--json`, `--timeout`, `--no-settle`, and `--boundaries`. Exit code `1` means the command failed (errors usually name the next command to run); exit code `2` means bad usage.
+</details>
 
-## Sessions, tabs, and profiles
+## Documentation and community
 
-- **Sessions**: every command belongs to `-s NAME`, `$HBA_SESSION`, or the git root (or working directory) name. Parallel agents should pass distinct `-s` names. `hba close` closes the session's own tabs and releases adopted ones; `hba close --keep` leaves its tabs open for you. A session idle for `idle_minutes` (default 30) ends like `--keep`.
-- **Tab groups**: agent tabs (popups included) sit in a per-window `hba` group and leave it automatically when closed, released, or idle. Grouping runs through a small helper extension (`~/.local/share/hba/extension`) loaded into the browser's last-used profile; other profiles can load it once via Load unpacked, or disable grouping with `tab_groups = false`.
-- **Profiles**: new tabs choose the first match of `-p`/`$HBA_PROFILE`, the session's current profile, a `[workspaces]` directory rule, `default_profile`, or the browser's last-used profile.
-
-## Configuration
-
-`hba` works with zero config on Helium. Optional settings live in `~/.config/hba/config.toml` or `HBA_*` variables (browser selection, profile aliases, workspace rules, `settle_ms`, `humanize`, `tab_groups`, `allowed_domains`, `blocked_domains`, `deny_commands`, `content_boundaries`). See [docs/configuration.md](docs/configuration.md) and [docs/architecture.md](docs/architecture.md).
-
-## Development
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for build and test commands. The live integration suite launches a throwaway headless browser with isolated profile, config, runtime, and data directories and never touches your browser; it passes against Helium (158/159) and Chrome (156+). `HBA_TRACE=1` writes per-command timings to `$XDG_RUNTIME_DIR/hba/daemon.log`.
+- [Architecture](docs/architecture.md): daemon lifecycle, isolated world, tab grouping, and security model.
+- [Configuration](docs/configuration.md): `~/.config/hba/config.toml` and `HBA_*` environment variables.
+- [Agent setup](AGENT-SETUP.md): repeatable installation prompt for coding agents.
+- [Changelog](CHANGELOG.md): release history from v0.1.0 to v0.3.0.
+- [Contributing](CONTRIBUTING.md): build, test, and live-suite instructions.
+- [Security policy](SECURITY.md): private vulnerability reporting and security scope.
+- [Code of conduct](CODE_OF_CONDUCT.md): community standards.
 
 ## License
 

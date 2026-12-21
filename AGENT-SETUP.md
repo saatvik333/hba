@@ -1,22 +1,26 @@
 # Set up hba (instructions for a coding agent)
 
 You are setting up `hba`, a CLI that lets coding agents use the user's own running browser, with
-its logins, in tabs of their own: Helium (the default and recommended), Google Chrome or Brave.
-Follow these steps in order. Run each command yourself, check its result, and stop to ask the
-user only where a step says so. Tell the user what you did at the end.
+its logins, in tabs of their own: Helium (the default and recommended), Chrome, Chromium, Brave,
+Edge, Vivaldi, or Opera. Follow these steps in order. Run each command yourself, check its result,
+and stop to ask the user only where a step says so. Tell the user what you did at the end.
 
 ## 1. Check the machine
 
 - `uname -s` must print `Linux`. Otherwise stop: `hba` supports Linux only.
 - Find the browser: Helium is `command -v helium-browser || ls /opt/helium-browser-bin/helium`,
-  Chrome is `command -v google-chrome-stable`, Brave is `command -v brave`. Use Helium when it is
-  installed. If only Chrome or Brave is, **ask the user** which browser `hba` should drive. If
+  Chrome is `command -v google-chrome-stable`, Brave is `command -v brave`, Chromium is
+  `command -v chromium`, Edge is `command -v microsoft-edge`, Vivaldi is `command -v vivaldi`,
+  Opera is `command -v opera`. Use Helium when it is installed. If only another Chromium browser
+  is installed, **ask the user** which browser `hba` should drive (or set `browser = "auto"`). If
   none is, stop and tell the user to install Helium from https://helium.computer/.
-- Rust 1.89 or newer: `cargo --version`. If cargo is missing or older, ask the user before
-  installing or updating it with rustup (https://rustup.rs).
+- Rust 1.89 or newer (`cargo --version`) if building from source; or download the prebuilt
+  `hba-x86_64-linux` binary from https://github.com/saatvik333/hba/releases/latest on x86_64 Linux.
 - `git --version` must work.
 
 ## 2. Install
+
+Source install (also gives you the `skill/` directory to link in Step 4):
 
 ```sh
 src="${XDG_DATA_HOME:-$HOME/.local/share}/hba-src"
@@ -25,8 +29,17 @@ cargo install --path "$src" --locked
 hba --version
 ```
 
-If `hba` is not found afterwards, `~/.cargo/bin` is missing from `PATH`: tell the user which shell
-file to add it to.
+Prebuilt Linux x86_64 binary (if Rust is not installed):
+
+```sh
+mkdir -p ~/.local/bin
+curl -fsSL https://github.com/saatvik333/hba/releases/latest/download/hba-x86_64-linux -o ~/.local/bin/hba
+chmod +x ~/.local/bin/hba
+hba --version
+```
+
+If `hba` is not found afterwards, `~/.cargo/bin` or `~/.local/bin` is missing from `PATH`: tell
+the user which shell file to add it to.
 
 ## 3. Turn on the browser's DevTools access
 
@@ -71,7 +84,7 @@ Link the skill into every agent skills directory that exists on this machine, cr
 `~/.agents/skills` if none does:
 
 ```sh
-src="${XDG_DATA_HOME:-$HOME/.local/share}/hba"
+src="${XDG_DATA_HOME:-$HOME/.local/share}/hba-src"
 for dir in ~/.agents/skills ~/.claude/skills ~/.codex/skills; do
   [ -d "$dir" ] || [ "$dir" = ~/.agents/skills ] || continue
   mkdir -p "$dir" && ln -sfn "$src/skill" "$dir/hba"
