@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-22
+
 ### Added
 - Flat-design light and dark SVG banners, benchmark charts, architecture diagram, and social preview card in `docs/assets/`.
 - Repository governance and automation: `SECURITY.md`, `CODE_OF_CONDUCT.md`, `CHANGELOG.md`, GitHub issue and PR templates, Dependabot config, and a tag-triggered release workflow.
@@ -17,7 +19,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 - Redesigned `README.md` around flat-design visual panels, collapsible reference tables, and verified metrics.
-- Expanded `Cargo.toml` package metadata (`homepage`, `documentation`, `keywords`, `categories`).
+- Simplified flat SVG styling by removing thick accent bars from browser tabs, summary strip, and diagram boxes.
+- Expanded `Cargo.toml` package metadata (`documentation`, `keywords`, `categories`).
 
 ## [0.3.0] - 2026-12-21
 
@@ -63,7 +66,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Initial Rust CLI and persistent daemon architecture driving running Helium over loopback DevTools.
 - Per-session tab isolation, accessibility snapshots with refs, trusted human-paced input, console/network/mock/HAR/performance/coverage DevTools commands, unpacked extension tools, and hidden-window screenshots.
 
-[Unreleased]: https://github.com/saatvik333/hba/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/saatvik333/hba/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/saatvik333/hba/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/saatvik333/hba/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/saatvik333/hba/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/saatvik333/hba/releases/tag/v0.1.0

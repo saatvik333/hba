@@ -227,7 +227,7 @@ Global flags: `-s/--session`, `-p/--profile`, `-T/--tab`, `--json`, `--timeout`,
 - [Architecture](docs/architecture.md): daemon lifecycle, isolated world, tab grouping, and security model.
 - [Configuration](docs/configuration.md): `~/.config/hba/config.toml` and `HBA_*` environment variables.
 - [Agent setup](AGENT-SETUP.md): repeatable installation prompt for coding agents.
-- [Changelog](CHANGELOG.md): release history from v0.1.0 to v0.3.0.
+- [Changelog](CHANGELOG.md): release history from v0.1.0 to v0.3.1.
 - [Contributing](CONTRIBUTING.md): build, test, and live-suite instructions.
 - [Security policy](SECURITY.md): private vulnerability reporting and security scope.
 - [Code of conduct](CODE_OF_CONDUCT.md): community standards.
