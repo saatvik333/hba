@@ -67,10 +67,19 @@ impl Page {
         let session = self.session()?;
         let mut signals = self.subscribe();
         // The browser answers once the server has; a slow one can take any time.
-        let navigate = self.heading_to(url, self.renderer_call("Page.navigate", json!({"url": url}), &session));
-        let navigated: Navigated = tokio::time::timeout_at(deadline.at, navigate)
+        let navigate = self.heading_to(
+            url,
+            self.guarded(self.cdp.raw_within(
+                "Page.navigate",
+                json!({"url": url}),
+                Some(&session),
+                deadline.left().max(Duration::from_millis(1)),
+            )),
+        );
+        let raw = tokio::time::timeout_at(deadline.at, navigate)
             .await
             .map_err(|_| deadline.missed(&format!("{url} to answer")))??;
+        let navigated: Navigated = serde_json::from_str(raw.get())?;
         if navigated.is_download {
             return Ok(());
         }
@@ -93,6 +102,7 @@ impl Page {
         let starts = {
             let mut state = self.state();
             state.pending = Some(url.to_owned());
+            state.history = false;
             state.starts
         };
         let stay = Undo::new({
@@ -176,14 +186,27 @@ impl Page {
     /// after `since` is in flight, for at most `cap`. Earlier requests (long polls, beacons) are
     /// ignored. Returns early when a navigation or dialog starts.
     pub async fn quiet(&self, since: Instant, cap: Duration) {
+        self.quiet_window(since, QUIET, cap).await;
+    }
+
+    async fn quiet_window(&self, since: Instant, window: Duration, cap: Duration) {
+        if cap.is_zero() || window.is_zero() {
+            return;
+        }
         let deadline = Instant::now() + cap;
         let starts = self.state().starts;
         let mut last = None;
         let mut stable_from = Instant::now();
         while Instant::now() < deadline {
-            let count = match self.main_world().await {
-                Ok(world) => self.call(&world, "function() { return this.hbaMutations; }", &[]).await.ok(),
-                Err(_) => None,
+            let count = match tokio::time::timeout_at(deadline.into(), self.main_world()).await {
+                Ok(Ok(world)) => tokio::time::timeout_at(
+                    deadline.into(),
+                    self.call(&world, "function() { return this.hbaMutations; }", &[]),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok),
+                _ => None,
             };
             if self.dialog().is_some() || self.state().starts != starts {
                 return;
@@ -193,7 +216,7 @@ impl Page {
             if count != last || busy {
                 last = count;
                 stable_from = Instant::now();
-            } else if stable_from.elapsed() >= QUIET {
+            } else if stable_from.elapsed() >= window.min(cap) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -214,10 +237,14 @@ impl Page {
     }
 
     /// After an input action: waits, within `timeout`, for the navigation it started, or for
-    /// the DOM to settle.
-    pub async fn settle(&self, mark: &Mark, timeout: Duration) -> Result<()> {
+    /// `settle_window` of DOM quiet (`Duration::ZERO` skips the quiet wait completely; non-zero
+    /// waits are capped at `SETTLE_CAP.max(settle_window)`).
+    pub async fn settle_with(&self, mark: &Mark, timeout: Duration, settle_window: Duration) -> Result<()> {
         let deadline = Deadline::after(timeout);
-        self.quiet(mark.at, SETTLE_CAP.min(deadline.left())).await;
+        if !settle_window.is_zero() {
+            let cap = SETTLE_CAP.max(settle_window).min(deadline.left());
+            self.quiet_window(mark.at, settle_window, cap).await;
+        }
         let navigating = {
             let state = self.state();
             state.starts != mark.starts || state.navigations != mark.navigations

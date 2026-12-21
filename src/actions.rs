@@ -267,7 +267,7 @@ pub async fn after(
     watch: crate::daemon::PopupWatch,
     diff: bool,
 ) -> Result<()> {
-    page.settle(mark, cx.timeout).await?;
+    page.settle_with(mark, cx.timeout, cx.settle_cap()).await?;
     cx.adopt_popups(browser, page, watch).await?;
     let mut report = String::new();
     page.report(mark, &mut report);
@@ -360,7 +360,7 @@ const FIELD_KIND: &str = "async function(e) { \
 pub async fn fill(cx: &mut Cx<'_>, args: FillArgs) -> Result<()> {
     let page = cx.page().await?;
     let browser = cx.browser().await?;
-    let text = args.text.replace("\r\n", "\n").replace('\r', "\n");
+    let text = args.text.as_deref().unwrap_or_default().replace("\r\n", "\n").replace('\r', "\n");
     let element = page.resolve(&args.target, action_timeout(cx)).await?;
     let kind = page.call(&element.world, FIELD_KIND, &[Arg::Object(&element.object)]).await?;
     let typed = match kind.as_str() {
@@ -429,11 +429,12 @@ pub async fn type_text(cx: &mut Cx<'_>, args: TypeArgs) -> Result<()> {
     let watch = cx.watch(&browser).await;
     let mark = page.mark();
     let human = page.human();
-    input::type_text(&page, &args.text, args.delay, human).await?;
+    let text = args.text.as_deref().unwrap_or_default();
+    input::type_text(&page, text, args.delay, human).await?;
     if args.submit {
         input::press(&page, &input::Chord::parse("Enter")?, human).await?;
     }
-    cx.say(format!("typed {}", crate::output::count(args.text.chars().count(), "character")));
+    cx.say(format!("typed {}", crate::output::count(text.chars().count(), "character")));
     after(cx, &browser, &page, &mark, watch, false).await
 }
 
@@ -555,6 +556,12 @@ async fn select_by_keys(page: &Page, element: &Element, values: &[String]) -> Re
     };
     let (mut at, mut value) = selected().await?;
     let distance = (at - wanted).abs();
+    let best = distance.min(wanted).min((count - 1 - wanted).max(0));
+    // Stepping a huge <select> with key events fires dozens or hundreds of intermediate change
+    // events and stalls for seconds; fall back to direct selection beyond 20 steps.
+    if best > 20 {
+        return Ok(None);
+    }
     let jump = if wanted < distance {
         Some("Home")
     } else if count - 1 - wanted < distance {
@@ -566,15 +573,20 @@ async fn select_by_keys(page: &Page, element: &Element, values: &[String]) -> Re
         input::press(page, &input::Chord::parse(key)?, true).await?;
         (at, value) = selected().await?;
     }
-    while at != wanted && page.dialog().is_none() {
+    let mut steps = 0_u32;
+    let mut prev_dist = (wanted - at).abs();
+    while at != wanted && page.dialog().is_none() && steps < 25 {
         let key = if wanted > at { "ArrowDown" } else { "ArrowUp" };
         input::press(page, &input::Chord::parse(key)?, true).await?;
         let (now, now_value) = selected().await?;
-        // The key moved nothing: the select does not take arrow keys, or the page stopped them.
-        if now == at {
+        let next_dist = (wanted - now).abs();
+        // Stopped moving or bounced away (e.g., page change listener resets selection).
+        if now == at || next_dist >= prev_dist {
             break;
         }
         (at, value) = (now, now_value);
+        prev_dist = next_dist;
+        steps += 1;
     }
     Ok((at == wanted).then_some(value))
 }
@@ -649,20 +661,27 @@ pub async fn scroll(cx: &mut Cx<'_>, args: ScrollArgs) -> Result<()> {
                 let human = page.human();
                 input::move_to(&page, at, human).await?;
                 input::wheel(&page, at, delta, human).await?;
-                let deadline = Instant::now() + Duration::from_millis(500);
+                let deadline = Instant::now() + Duration::from_millis(800);
                 while !moved && Instant::now() < deadline {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                     moved = page.call(&world, SCROLL_POSITION, &[scroll_target(object)]).await? != before;
                 }
             }
             // A painting page applies a wheel within a few frames; one that didn't (covered or
-            // off-screen element, non-scrolling target) gets a direct scroll.
+            // off-screen element, non-scrolling target) gets a direct scroll to the target offset
+            // so a late wheel commit never doubles the distance.
             if !moved {
                 page.call(
                     &world,
-                    "function(e, dx, dy) { const s = e || this.document.scrollingElement || this.document.documentElement; \
-                       s.scrollBy({left: dx, top: dy, behavior: 'instant'}); }",
-                    &[scroll_target(object), Arg::Value(json!(delta.0)), Arg::Value(json!(delta.1))],
+                    "function(e, x, y, dx, dy) { const s = e || this.document.scrollingElement || this.document.documentElement; \
+                       s.scrollTo({left: x + dx, top: y + dy, behavior: 'instant'}); }",
+                    &[
+                        scroll_target(object),
+                        Arg::Value(before[0].clone()),
+                        Arg::Value(before[1].clone()),
+                        Arg::Value(json!(delta.0)),
+                        Arg::Value(json!(delta.1)),
+                    ],
                 )
                 .await?;
             }
@@ -747,51 +766,55 @@ pub async fn wait(cx: &mut Cx<'_>, args: WaitArgs) -> Result<()> {
     let page = cx.page().await?;
     let deadline = Instant::now() + cx.timeout;
     let started = Instant::now();
+    let has_cond = args.text.is_some() || args.url.is_some() || args.until.is_some();
+    if args.load.is_none() && args.what.is_none() && !has_cond {
+        bail!("say what to wait for: milliseconds, an element, --text, --url, --load or --until");
+    }
     if let Some(state) = args.load {
         page.wait_load(state, crate::page::Deadline::after(cx.timeout)).await?;
-    } else if let Some(target) = &args.what {
-        let gone = args.gone;
+    }
+    if args.what.is_some() || has_cond {
         loop {
-            // A poll that outlasts the deadline (a busy renderer) counts as not yet.
-            match tokio::time::timeout_at(deadline.into(), visible(&page, target)).await {
-                Ok(Ok(present)) if present != gone => break,
-                Ok(Ok(_)) | Err(_) => {}
-                // Between two documents the element is neither there nor gone yet.
-                Ok(Err(error)) if crate::inspect::retryable(&error) => {}
-                Ok(Err(error)) => return Err(error),
-            }
-            if Instant::now() >= deadline {
-                bail!(
-                    "{target} did not {} within {:.0}s",
-                    if gone { "go away" } else { "appear" },
-                    cx.timeout.as_secs_f32()
-                );
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    } else if args.text.is_some() || args.url.is_some() || args.until.is_some() {
-        loop {
-            match tokio::time::timeout_at(deadline.into(), holds(&page, &args)).await {
+            let ready = async {
+                if let Some(target) = &args.what
+                    && visible(&page, target).await? == args.gone
+                {
+                    return Ok(false);
+                }
+                Ok::<_, anyhow::Error>(!has_cond || holds(&page, &args).await?)
+            };
+            match tokio::time::timeout_at(deadline.into(), ready).await {
                 Ok(Ok(true)) => break,
                 Ok(Ok(false)) | Err(_) => {}
-                // A navigation during the poll: the next one asks the new document.
                 Ok(Err(error)) if crate::inspect::retryable(&error) => {}
                 Ok(Err(error)) => return Err(error),
             }
             if Instant::now() >= deadline {
+                if let Some(target) = &args.what
+                    && !has_cond
+                {
+                    bail!(
+                        "{target} did not {} within {:.0}s",
+                        if args.gone { "go away" } else { "appear" },
+                        cx.timeout.as_secs_f32()
+                    );
+                }
                 bail!("the condition did not hold within {:.0}s", cx.timeout.as_secs_f32());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-    } else {
-        bail!("say what to wait for: milliseconds, an element, --text, --url, --load or --until");
     }
     cx.say(format!("ok after {} ms", started.elapsed().as_millis()));
     Ok(())
 }
 
-/// Whether the `--text`, `--url` or `--until` condition of a wait holds now.
+/// Whether all given `--text`, `--url`, and `--until` conditions hold now.
 async fn holds(page: &Page, args: &WaitArgs) -> Result<bool> {
+    if let Some(url) = &args.url
+        && !url_matches(&page.url(), url)
+    {
+        return Ok(false);
+    }
     if let Some(text) = &args.text {
         let world = page.main_world().await?;
         let shown = page
@@ -801,13 +824,16 @@ async fn holds(page: &Page, args: &WaitArgs) -> Result<bool> {
                 &[Arg::Value(json!(text))],
             )
             .await?;
-        Ok(shown.as_bool().unwrap_or(false))
-    } else if let Some(url) = &args.url {
-        Ok(url_matches(&page.url(), url))
-    } else {
-        let expression = args.until.as_deref().unwrap_or("true");
-        Ok(truthy(&page.evaluate(expression, false).await?))
+        if !shown.as_bool().unwrap_or(false) {
+            return Ok(false);
+        }
     }
+    if let Some(expression) = &args.until
+        && !truthy(&page.evaluate(expression, false).await?)
+    {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Whether `target` is on the page and visible.

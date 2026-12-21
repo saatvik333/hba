@@ -21,7 +21,7 @@ impl Body {
     /// Length of the decoded body in bytes.
     pub fn decoded_len(&self) -> usize {
         if self.base64 {
-            self.text.len() / 4 * 3 - self.text.bytes().rev().take_while(|b| *b == b'=').count()
+            (self.text.len() / 4 * 3).saturating_sub(self.text.bytes().rev().take_while(|b| *b == b'=').count())
         } else {
             self.text.len()
         }
@@ -195,11 +195,13 @@ fn headers(headers: &Value) -> Vec<Value> {
 
 /// The `Cookie` header as HAR cookies; a pair without `=` is a cookie without a name.
 fn request_cookies(headers: &Value) -> Vec<Value> {
-    let Some(cookies) = header(headers, "cookie") else {
+    let Some(map) = headers.as_object() else {
         return Vec::new();
     };
-    cookies
-        .split(['\n', ';'])
+    map.iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+        .filter_map(|(_, v)| v.as_str())
+        .flat_map(|cookies| cookies.split(['\n', ';']))
         .map(str::trim)
         .filter(|pair| !pair.is_empty())
         .map(|pair| {
@@ -212,10 +214,15 @@ fn request_cookies(headers: &Value) -> Vec<Value> {
 /// The `Set-Cookie` lines as HAR cookies. `Max-Age` counts from `now` (seconds since the epoch)
 /// and wins over `Expires`, as in browsers.
 fn response_cookies(headers: &Value, now: f64) -> Vec<Value> {
-    let Some(lines) = header(headers, "set-cookie") else {
+    let Some(map) = headers.as_object() else {
         return Vec::new();
     };
-    lines.split('\n').filter_map(|line| set_cookie(line, now)).collect()
+    map.iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+        .filter_map(|(_, v)| v.as_str())
+        .flat_map(|lines| lines.split('\n'))
+        .filter_map(|line| set_cookie(line, now))
+        .collect()
 }
 
 fn set_cookie(line: &str, now: f64) -> Option<Value> {
@@ -279,7 +286,14 @@ fn cookie_date(text: &str) -> Option<f64> {
         }
     }
     let ((hour, minute, second), day, month, year) = (time?, day?, month?, year?);
-    if !(1..=31).contains(&day) || year < 1601 || hour > 23 || minute > 59 || second > 59 {
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day < 1 || day > max_day || year < 1601 || hour > 23 || minute > 59 || second > 59 {
         return None;
     }
     let days = days_from_civil(i64::from(year), i64::from(month), i64::from(day));

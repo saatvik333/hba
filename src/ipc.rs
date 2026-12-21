@@ -22,15 +22,22 @@ pub const DAEMON_DRAIN: Duration = Duration::from_secs(60);
 /// Variables the daemon reads once when it starts. A client whose values differ gets a fresh
 /// daemon instead of one that would silently ignore them. `HOME` places `~/` paths and the XDG
 /// directories that are not set.
-const DAEMON_ENV: [&str; 9] = [
+const DAEMON_ENV: [&str; 16] = [
     "HBA_CONFIG",
     "HBA_BROWSER",
     "HBA_USER_DATA_DIR",
     "HBA_LAUNCHER",
+    "HBA_PROCESS",
     "HBA_HUMANIZE",
+    "HBA_SETTLE_MS",
+    "HBA_ALLOWED_DOMAINS",
+    "HBA_BLOCKED_DOMAINS",
+    "HBA_DENY_COMMANDS",
+    "HBA_CONTENT_BOUNDARIES",
     "HBA_CDP",
     "HBA_TRACE",
     "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
     "HOME",
 ];
 
@@ -50,6 +57,10 @@ pub struct Request {
     pub tab: Option<String>,
     pub json: bool,
     pub timeout_secs: Option<f64>,
+    #[serde(default)]
+    pub no_settle: bool,
+    #[serde(default)]
+    pub boundaries: bool,
     pub command: Command,
 }
 
@@ -133,6 +144,8 @@ mod tests {
             tab: None,
             json: false,
             timeout_secs: None,
+            no_settle: false,
+            boundaries: false,
             command,
         }
     }

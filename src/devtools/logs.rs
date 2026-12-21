@@ -28,8 +28,14 @@ pub async fn console(cx: &mut Cx<'_>, args: ConsoleArgs) -> Result<()> {
     }
     if args.on || args.off {
         let capture = if args.on { Capture::On } else { Capture::Off };
-        page.console.lock().expect("console lock").capture = capture;
-        crate::console::apply(&page).await?;
+        let previous = {
+            let mut log = page.console.lock().expect("console lock");
+            std::mem::replace(&mut log.capture, capture)
+        };
+        if let Err(error) = crate::console::apply(&page).await {
+            page.console.lock().expect("console lock").capture = previous;
+            return Err(error);
+        }
         if args.off {
             cx.say(format!("console capture off for {tab}"));
         } else if page.is_local() {
@@ -72,7 +78,15 @@ pub async fn console(cx: &mut Cx<'_>, args: ConsoleArgs) -> Result<()> {
     if let Some(note) = capture_note(&page) {
         text.push_str(&note);
     }
-    crate::inspect::emit_budgeted(cx, &text, BUDGET, "console", "log", "use -n or --level to narrow it")
+    crate::inspect::emit_untrusted_budgeted(
+        cx,
+        &text,
+        BUDGET,
+        "console",
+        "log",
+        "use -n or --level to narrow it",
+        &page.url(),
+    )
 }
 
 /// `hba errors`: exceptions, console errors and failed requests in the order they happened.
@@ -119,7 +133,7 @@ pub async fn errors(cx: &mut Cx<'_>, args: ErrorsArgs) -> Result<()> {
     if let Some(note) = capture_note(&page) {
         text.push_str(&note);
     }
-    crate::inspect::emit_budgeted(cx, &text, BUDGET, "errors", "log", "use -n to narrow it")
+    crate::inspect::emit_untrusted_budgeted(cx, &text, BUDGET, "errors", "log", "use -n to narrow it", &page.url())
 }
 
 fn capturing(page: &Page) -> bool {

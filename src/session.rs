@@ -145,6 +145,9 @@ impl Store {
 
     /// `t5`, `5`, a full target id or a unique id prefix → target id.
     pub fn resolve_tab(&self, query: &str, live: &[String]) -> Result<String> {
+        if query.trim().is_empty() {
+            bail!("give a tab number or id; see `hba tabs --all`");
+        }
         let number = query.strip_prefix('t').unwrap_or(query);
         if let Ok(n) = number.parse::<u32>() {
             return self
@@ -166,6 +169,15 @@ impl Store {
     /// The session currently holding a tab, if any.
     pub fn holder(&self, tab: &str) -> Option<&str> {
         self.sessions.iter().find(|(_, session)| session.owns(tab)).map(|(name, _)| name.as_str())
+    }
+
+    /// The tabs sessions other than `except` hold.
+    pub fn held(&self, except: &[String]) -> Vec<String> {
+        self.sessions
+            .iter()
+            .filter(|(name, _)| !except.contains(name))
+            .flat_map(|(_, session)| session.tabs.iter().map(|tab| tab.id.clone()))
+            .collect()
     }
 
     /// Forgets tabs that no longer exist, and sessions left holding nothing.

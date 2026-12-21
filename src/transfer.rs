@@ -52,6 +52,7 @@ fn file_paths(cx: &Cx<'_>, files: &[impl AsRef<Path>]) -> Result<Vec<String>> {
         .iter()
         .map(|file| {
             let path = cx.path(file.as_ref());
+            let path = std::fs::canonicalize(&path).with_context(|| format!("{} is not a file", path.display()))?;
             if !path.is_file() {
                 bail!("{} is not a file", path.display());
             }
@@ -150,6 +151,7 @@ const WATCH_DRAG: &str = "function() { \
 const UNWATCH_DRAG: &str = "function() { if (this.hbaDrag) { this.hbaDrag.stop(); this.hbaDrag = null; } }";
 
 /// Where a drag stands: the pointer is down, or the page's HTML5 drag carries `data`.
+#[derive(Clone)]
 enum Drag {
     Pressed,
     Html5(Value),
@@ -165,32 +167,56 @@ pub async fn drag(cx: &mut Cx<'_>, args: DragArgs) -> Result<()> {
     let watch = cx.watch(&browser).await;
     let mark = page.mark();
     let session = page.session()?;
-    // Its own task, so a client that hangs up does not leave the tab intercepting drags or the
-    // page seeing a held button.
-    let (dragging, world, target) = (Arc::clone(&page), source.world.clone(), destination.clone());
-    let state = tokio::spawn(async move {
-        let page = dragging;
-        page.call(&world, WATCH_DRAG, &[]).await?;
-        page.cdp.send("Input.setInterceptDrags", json!({"enabled": true}), Some(&session)).await?;
-        let mut state = Drag::Pressed;
-        let outcome = drag_to(&page, &world, &target, from, patience, &mut state).await;
-        if outcome.is_err() {
-            // Let go so the page is not left mid-drag.
-            let (x, y) = page.mouse();
-            let release = match &state {
-                Drag::Html5(data) => {
-                    page.input("Input.dispatchDragEvent", json!({"type": "dragCancel", "x": x, "y": y, "data": data}))
+    let (world, target) = (source.world.clone(), destination.clone());
+    // Track drag state in a shared guard so cancellation releases the mouse/drag and restores interception.
+    let state_slot = Arc::new(std::sync::Mutex::new(None::<Drag>));
+    let watch_on = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let intercept_on = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cleanup = Undo::new({
+        let (page, world, session) = (Arc::clone(&page), world.clone(), Arc::clone(&session));
+        let (state_slot, watch_on, intercept_on) =
+            (Arc::clone(&state_slot), Arc::clone(&watch_on), Arc::clone(&intercept_on));
+        async move {
+            let held = state_slot.lock().expect("drag state").take();
+            if let Some(drag) = held {
+                let (x, y) = page.mouse();
+                let release = match &drag {
+                    Drag::Html5(data) => {
+                        page.input(
+                            "Input.dispatchDragEvent",
+                            json!({"type": "dragCancel", "x": x, "y": y, "data": data}),
+                        )
                         .await
-                }
-                Drag::Pressed => mouse_event(&page, "mouseReleased", (x, y), 0).await,
-            };
-            release.ok();
+                    }
+                    Drag::Pressed => mouse_event(&page, "mouseReleased", (x, y), 0).await,
+                };
+                release.ok();
+            }
+            if intercept_on.load(std::sync::atomic::Ordering::Acquire) {
+                page.cdp.send("Input.setInterceptDrags", json!({"enabled": false}), Some(&session)).await.ok();
+            }
+            if watch_on.load(std::sync::atomic::Ordering::Acquire) {
+                page.call(&world, UNWATCH_DRAG, &[]).await.ok();
+            }
         }
-        page.cdp.send("Input.setInterceptDrags", json!({"enabled": false}), Some(&session)).await.ok();
-        page.call(&world, UNWATCH_DRAG, &[]).await.ok();
-        outcome.map(|()| state)
-    })
-    .await??;
+    });
+    let outcome = async {
+        page.call(&world, WATCH_DRAG, &[]).await?;
+        watch_on.store(true, std::sync::atomic::Ordering::Release);
+        page.cdp.send("Input.setInterceptDrags", json!({"enabled": true}), Some(&session)).await?;
+        intercept_on.store(true, std::sync::atomic::Ordering::Release);
+        let mut state = Drag::Pressed;
+        let result = drag_to(&page, &world, &target, from, patience, &mut state, &state_slot).await;
+        if result.is_ok() {
+            *state_slot.lock().expect("drag state") = None;
+        } else {
+            *state_slot.lock().expect("drag state") = Some(state.clone());
+        }
+        result.map(|()| state)
+    }
+    .await;
+    cleanup.finish().await;
+    let state = outcome?;
     let how = match state {
         Drag::Html5(_) => " (HTML5 drag and drop)",
         Drag::Pressed => "",
@@ -209,11 +235,13 @@ async fn drag_to(
     from: (f64, f64),
     patience: Duration,
     state: &mut Drag,
+    state_slot: &std::sync::Mutex<Option<Drag>>,
 ) -> Result<()> {
     let human = page.human();
     let mut signals = page.subscribe();
     crate::input::move_to(page, from, human).await?;
     mouse_event(page, "mousePressed", from, 1).await?;
+    *state_slot.lock().expect("drag state") = Some(Drag::Pressed);
     let to = actions::actionable_point(page, destination, None, false, patience).await?;
     let steps = step_count(from, to);
     for step in 1..=steps {
@@ -229,8 +257,8 @@ async fn drag_to(
             }
             Drag::Pressed => {
                 // The page decides with the first moves whether this becomes an HTML5 drag; Blink
-                // starts one only after the pointer has travelled a few pixels, so every step asks.
-                if step == 1 {
+                // starts one only after the pointer has travelled a few pixels, so wait on first and last step.
+                if step == 1 || step == steps {
                     mouse_event(page, "mouseMoved", point, 1).await?;
                 } else {
                     // Later moves go out without waiting: a page that is not drawing takes a lone
@@ -245,7 +273,8 @@ async fn drag_to(
                         json!({"type": "dragEnter", "x": point.0, "y": point.1, "data": data}),
                     )
                     .await?;
-                    *state = Drag::Html5(data);
+                    *state = Drag::Html5(data.clone());
+                    *state_slot.lock().expect("drag state") = Some(Drag::Html5(data));
                 }
             }
         }

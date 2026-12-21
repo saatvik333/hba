@@ -69,14 +69,19 @@ pub async fn clip(cx: &mut Cx<'_>, args: ClipArgs) -> Result<()> {
         };
         match outcome {
             Ok(line) => {
-                return crate::inspect::emit_budgeted(
-                    cx,
-                    &line,
-                    BUDGET,
-                    "clipboard",
-                    "txt",
-                    "all of it is in the file",
-                );
+                return if args.text.is_none() {
+                    crate::inspect::emit_untrusted_budgeted(
+                        cx,
+                        &line,
+                        BUDGET,
+                        "clipboard",
+                        "txt",
+                        "all of it is in the file",
+                        "clipboard",
+                    )
+                } else {
+                    crate::inspect::emit_budgeted(cx, &line, BUDGET, "clipboard", "txt", "all of it is in the file")
+                };
             }
             Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == ErrorKind::NotFound) => {}
             Err(error) => {
@@ -91,25 +96,38 @@ pub async fn clip(cx: &mut Cx<'_>, args: ClipArgs) -> Result<()> {
 }
 
 async fn read(tool: &Tool) -> Result<String> {
+    const MAX_READ: u64 = 4 << 20;
     let (program, flags) = tool.read.split_first().expect("tool commands are not empty");
-    let child = Command::new(program)
+    let mut child = Command::new(program)
         .args(flags)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
-    let output = tokio::time::timeout(TOOL_TIMEOUT, child.wait_with_output())
-        .await
-        .with_context(|| format!("{program} did not answer within {}s", TOOL_TIMEOUT.as_secs()))??;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() {
+    let mut stdout = child.stdout.take().context("the clipboard tool has no stdout")?;
+    let mut stderr = child.stderr.take().context("the clipboard tool has no stderr")?;
+    let output = tokio::time::timeout(TOOL_TIMEOUT, async {
+        let (mut out_buf, mut err_buf) = (Vec::new(), Vec::new());
+        let mut out_take = (&mut stdout).take(MAX_READ);
+        let mut err_take = (&mut stderr).take(64 << 10);
+        let (out_res, err_res, status_res) =
+            tokio::join!(out_take.read_to_end(&mut out_buf), err_take.read_to_end(&mut err_buf), child.wait(),);
+        out_res?;
+        err_res?;
+        Ok::<_, std::io::Error>((status_res?, out_buf, err_buf))
+    })
+    .await
+    .with_context(|| format!("{program} did not answer within {}s", TOOL_TIMEOUT.as_secs()))??;
+    let (status, out_buf, err_buf) = output;
+    let stderr = String::from_utf8_lossy(&err_buf);
+    if !status.success() {
         if is_empty_clipboard(&stderr) {
             return Ok("(the clipboard holds no text)".to_owned());
         }
         bail!("{program} failed: {}", stderr.trim());
     }
-    match String::from_utf8(output.stdout) {
+    match String::from_utf8(out_buf) {
         Ok(text) if text.is_empty() => Ok("(the clipboard is empty)".to_owned()),
         Ok(text) => Ok(text),
         Err(_) => Ok("(the clipboard holds binary data, not text)".to_owned()),

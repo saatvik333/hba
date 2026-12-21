@@ -19,7 +19,7 @@ const MEASURE: &str = r"async function() {
     if (!PerformanceObserver.supportedEntryTypes.includes(type)) return resolve([]);
     const entries = [];
     const observer = new PerformanceObserver((list) => entries.push(...list.getEntries()));
-    observer.observe({type, buffered: true, ...options});
+    try { observer.observe({type, buffered: true, ...options}); } catch { return resolve([]); }
     setTimeout(() => {
       entries.push(...observer.takeRecords());
       observer.disconnect();

@@ -184,6 +184,37 @@ impl Page {
         }
     }
 
+    /// Ends a navigation that never commits (a download, a 204 response) as well. A history
+    /// navigation may be a restore from the back/forward cache, whose commit follows: clear
+    /// `history` so it cannot bleed into a later non-history navigation.
+    fn on_frame_stopped(self: &Arc<Self>, frame_id: &str) {
+        let mut state = self.state();
+        if state.main_frame.as_deref() != Some(frame_id) {
+            return;
+        }
+        let ended = state.pending.take().is_some();
+        let history = std::mem::take(&mut state.history);
+        drop(state);
+        if ended && history {
+            self.console.lock().expect("console lock").set_restoring(true);
+            // If no bfcache commit follows shortly (aborted/204 history nav),
+            // restore console capture so local pages do not stay dark.
+            let page = self.arc();
+            let starts = page.state().starts;
+            let navs = page.navigations();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                if page.state().starts == starts && page.navigations() == navs {
+                    page.console.lock().expect("console lock").set_restoring(false);
+                    crate::console::reconsider(&page);
+                }
+            });
+        } else if ended {
+            crate::console::reconsider(self);
+        }
+        self.signal(Signal::Lifecycle);
+    }
+
     fn on_page_event(self: &Arc<Self>, event: &Event) {
         let session = event.session.as_ref();
         match event.method.as_str() {
@@ -242,22 +273,8 @@ impl Page {
                 }
             }
             "Page.frameStoppedLoading" => {
-                // Ends a navigation that never commits (a download, a 204 response) as well. A
-                // history navigation may be a restore from the back/forward cache, whose commit
-                // follows: until then capture stays as the navigation set it.
                 if let Ok(stopped) = event.parse::<FrameStopped>() {
-                    let mut state = self.state();
-                    if state.main_frame.as_deref() == Some(stopped.frame_id.as_str()) {
-                        let ended = state.pending.take().is_some();
-                        let history = state.history;
-                        drop(state);
-                        if ended && history {
-                            self.console.lock().expect("console lock").set_restoring(true);
-                        } else if ended {
-                            crate::console::reconsider(self);
-                        }
-                        self.signal(Signal::Lifecycle);
-                    }
+                    self.on_frame_stopped(&stopped.frame_id);
                 }
             }
             "Page.lifecycleEvent" => {
@@ -361,6 +378,7 @@ impl Page {
                     state.next_seq += 1;
                     let seq = state.next_seq;
                     // An out-of-process frame's target id is its frame id.
+                    state.snapshotted.remove(&info.target_id);
                     let frame = state.frames.entry(info.target_id.clone()).or_insert(Frame {
                         session: Arc::clone(&session),
                         parent: None,
@@ -385,6 +403,7 @@ impl Page {
 
     fn on_detached(&self, session: &str) {
         self.cdp.unroute(session);
+        self.devtools.lock().expect("devtools lock").on_detached(Some(session));
         let mut state = self.state();
         state.pages.retain(|_, (s, _)| &**s != session);
         if state.primary.as_deref() == Some(session) {
@@ -524,6 +543,9 @@ impl Page {
                 world: None,
             });
             entry.session = Arc::clone(session);
+            if is_page && node.frame.parent_id.is_none() {
+                entry.seq = 0;
+            }
             if entry.parent.is_none() {
                 entry.parent.clone_from(&node.frame.parent_id);
             }
@@ -541,6 +563,7 @@ impl Page {
             self.console.lock().expect("console lock").set_document(frame.loader_id.clone());
             state.navigations += 1;
             state.pending = None;
+            state.history = false;
             state.dialog = None;
             // A document restored from the back/forward cache does not load again.
             if restored && let Some(loader) = &frame.loader_id {
@@ -548,6 +571,7 @@ impl Page {
             }
         }
         let next = state.next_seq + 1;
+        state.snapshotted.remove(&frame.id);
         let entry = state.frames.entry(frame.id).or_insert(Frame {
             session: Arc::clone(session),
             parent: frame.parent_id.clone(),
@@ -576,13 +600,21 @@ impl Page {
         let DialogOpening { kind, message, default_prompt } = opening;
         // Alerts and leave-page prompts only inform; confirm and prompt wait for a decision.
         if kind == "alert" || kind == "beforeunload" {
-            self.state().notes.push(format!("{kind} {message:?} (accepted)"));
+            let mut state = self.state();
+            if state.notes.len() >= 64 {
+                state.notes.remove(0);
+            }
+            state.notes.push(format!("{kind} {message:?} (accepted)"));
+            drop(state);
             let (cdp, session) = (self.cdp.clone(), Arc::clone(session));
             tokio::spawn(async move {
                 cdp.send("Page.handleJavaScriptDialog", json!({"accept": true}), Some(&session)).await.ok();
             });
         } else {
-            self.state().dialog = Some(Dialog { kind, message, default_prompt });
+            let mut state = self.state();
+            state.next_dialog += 1;
+            let id = state.next_dialog;
+            state.dialog = Some(Dialog { id, session: Arc::clone(session), kind, message, default_prompt });
         }
         self.signal(Signal::Dialog);
     }

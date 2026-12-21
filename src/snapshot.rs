@@ -71,6 +71,7 @@ pub struct Bounds {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Options {
     pub interactive: bool,
+    pub compact: bool,
     pub viewport: bool,
     pub boxes: bool,
     pub raw: bool,
@@ -195,7 +196,7 @@ pub fn render(tree: Tree, options: &Options) -> Vec<String> {
         nodes = compact(nodes, origin.as_deref());
     }
     if options.interactive {
-        nodes = interactive_only(nodes);
+        nodes = interactive_only(nodes, options.compact);
     }
     if !options.boxes {
         strip_boxes(&mut nodes);
@@ -372,16 +373,13 @@ fn needs_quotes(text: &str) -> bool {
         if matches!(c, '\u{0}'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{7f}'..='\u{9f}')
             || matches!(c, '{' | '}' | '`' | '\n' | '\r')
             || (c == '#' && previous.is_some_and(js_space))
+            || (matches!(previous, Some('\n' | ':')) && js_space(c))
         {
             return true;
         }
         previous = Some(c);
     }
-    let chars: Vec<char> = text.chars().collect();
-    if chars.windows(2).any(|pair| matches!(pair[0], '\n' | ':') && js_space(pair[1])) || last == ':' {
-        return true;
-    }
-    if first == '-' || first == '[' || "&*],?!>|@\"'#%".contains(first) {
+    if last == ':' || first == '-' || first == '[' || "&*],?!>|@\"'#%".contains(first) {
         return true;
     }
     js_numeric(text)
@@ -521,11 +519,12 @@ fn in_viewport(nodes: Vec<Node>, (width, height): (f64, f64)) -> Vec<Node> {
 }
 
 /// Keeps actionable elements plus the headings and named containers that locate them.
-fn interactive_only(nodes: Vec<Node>) -> Vec<Node> {
+/// When `compact` is true, omits orientation-only headings and broad structural landmarks.
+fn interactive_only(nodes: Vec<Node>, compact: bool) -> Vec<Node> {
     let mut out = Vec::new();
     for node in nodes {
         let Node::Element(mut element) = node else { continue };
-        let children = interactive_only(std::mem::take(&mut element.children));
+        let children = interactive_only(std::mem::take(&mut element.children), compact);
         if is_interactive(&element) {
             element.children = children;
             if !intrinsically_clickable(&element.role) && element.role != "iframe" {
@@ -533,33 +532,20 @@ fn interactive_only(nodes: Vec<Node>) -> Vec<Node> {
             }
             out.push(Node::Element(element));
         } else if element.role == "heading" {
-            element.children.clear();
-            out.push(Node::Element(element));
+            if !compact {
+                element.children.clear();
+                out.push(Node::Element(element));
+            }
             out.extend(children);
         } else if !children.is_empty() {
-            let landmark = matches!(
-                element.role.as_str(),
-                "dialog"
-                    | "alertdialog"
-                    | "form"
-                    | "navigation"
-                    | "main"
-                    | "banner"
-                    | "contentinfo"
-                    | "complementary"
-                    | "region"
-                    | "search"
-                    | "menu"
-                    | "menubar"
-                    | "tablist"
-                    | "toolbar"
-                    | "listbox"
-                    | "tree"
-                    | "grid"
-                    | "table"
-                    | "row"
-                    | "radiogroup"
-            );
+            let landmark = match element.role.as_str() {
+                "dialog" | "alertdialog" | "form" | "search" | "menu" | "menubar" | "tablist" | "toolbar"
+                | "listbox" | "tree" | "grid" | "table" | "row" | "radiogroup" => {
+                    !(compact && element.role == "form" && element.name.as_deref().is_none_or(str::is_empty))
+                }
+                "navigation" | "main" | "banner" | "contentinfo" | "complementary" | "region" => !compact,
+                _ => false,
+            };
             if landmark {
                 element.children = children;
                 element.text = None;
@@ -709,6 +695,31 @@ mod tests {
                 "  - button \"Go\" [ref=e6]",
                 "  - dialog \"Confirm\" [ref=e7]:",
                 "    - button \"OK\" [ref=e8]",
+            ]
+        );
+    }
+
+    #[test]
+    fn interactive_compact_drops_headings_and_structural_landmarks() {
+        let t = tree(json!([
+            {"role": "banner", "ref": "e1", "children": [{"role": "link", "name": "Home", "ref": "e2"}]},
+            {"role": "main", "ref": "e3", "children": [
+                {"role": "heading", "name": "Title", "level": 1, "ref": "e4"},
+                {"role": "form", "ref": "e5", "children": [{"role": "button", "name": "Send", "ref": "e6"}]},
+                {"role": "form", "name": "Login", "ref": "e7", "children": [{"role": "button", "name": "In", "ref": "e8"}]},
+                {"role": "dialog", "name": "Confirm", "ref": "e9", "children": [{"role": "button", "name": "OK", "ref": "e10"}]}
+            ]}
+        ]));
+        let lines = render(t, &Options { interactive: true, compact: true, ..Options::default() });
+        assert_eq!(
+            lines,
+            [
+                "- link \"Home\" [ref=e2]",
+                "- button \"Send\" [ref=e6]",
+                "- form \"Login\" [ref=e7]:",
+                "  - button \"In\" [ref=e8]",
+                "- dialog \"Confirm\" [ref=e9]:",
+                "  - button \"OK\" [ref=e10]",
             ]
         );
     }

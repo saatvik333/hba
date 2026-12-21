@@ -14,8 +14,16 @@ use crate::page::{Deadline, Mark, Page};
 
 pub async fn open(cx: &mut Cx<'_>, args: OpenArgs) -> Result<()> {
     let url = normalize_url(&args.url, &cx.cwd);
+    cx.config()?.domain_policy().check_url(&url)?;
     let browser = cx.browser().await?;
-    let reuse = !args.new && cx.current_tab(&browser).await.is_ok();
+    let reuse = if args.new {
+        false
+    } else if cx.tab_flag.is_some() {
+        cx.current_tab(&browser).await?;
+        true
+    } else {
+        cx.current_tab(&browser).await.is_ok()
+    };
     let page = if reuse { cx.page().await? } else { cx.new_tab(args.front).await? };
     if reuse && args.front {
         browser.cdp.send("Target.activateTarget", json!({"targetId": page.tab}), None).await?;
@@ -47,15 +55,28 @@ pub async fn history(cx: &mut Cx<'_>, delta: i64) -> Result<()> {
     }
     let page = cx.page().await?;
     let session = page.session()?;
-    let history: History = page.cdp.call("Page.getNavigationHistory", json!({}), Some(&session)).await?;
+    let history: History = page.renderer_call("Page.getNavigationHistory", json!({}), &session).await?;
     let index = history.current_index + delta;
     let Some(entry) = usize::try_from(index).ok().and_then(|i| history.entries.get(i)) else {
         bail!("no {} history entry", if delta < 0 { "previous" } else { "next" });
     };
     let mark = page.mark();
-    let go = page.cdp.send("Page.navigateToHistoryEntry", json!({"entryId": entry.id}), Some(&session));
+    let go = page.guarded(page.cdp.send("Page.navigateToHistoryEntry", json!({"entryId": entry.id}), Some(&session)));
     page.heading_to(&entry.url, go).await?;
-    page.settle(&mark, cx.timeout).await?;
+    let deadline = Deadline::after(cx.timeout);
+    let mut signals = page.subscribe();
+    let started = || page.navigations() != mark.navigations || page.state_pending().is_some();
+    if !started() {
+        page.wait_for(
+            &mut signals,
+            Deadline::after(cx.timeout.min(std::time::Duration::from_secs(2))),
+            "history navigation to start",
+            started,
+        )
+        .await
+        .ok();
+    }
+    page.settle_with(&mark, deadline.left(), cx.settle_cap()).await?;
     let browser = cx.browser().await?;
     let title = title(&browser, &page).await?;
     say_where(cx, &page, &mark, "", &title);
@@ -67,9 +88,10 @@ pub async fn reload(cx: &mut Cx<'_>, args: ReloadArgs) -> Result<()> {
     let session = page.session()?;
     let deadline = Deadline::after(cx.timeout);
     let mark = page.mark();
+    let old_loader = page.loader();
     let mut signals = page.subscribe();
-    page.cdp.send("Page.reload", json!({"ignoreCache": args.hard}), Some(&session)).await?;
-    let committed = || page.navigations() != mark.navigations;
+    page.guarded(page.cdp.send("Page.reload", json!({"ignoreCache": args.hard}), Some(&session))).await?;
+    let committed = || page.loader() != old_loader && page.loader().is_some();
     page.wait_for(&mut signals, deadline, "the reloaded page to commit", committed).await?;
     page.wait_load(LoadState::Dom, deadline).await?;
     let browser = cx.browser().await?;

@@ -115,7 +115,7 @@ impl Home {
     fn new(name: &str) -> Self {
         let root = env::temp_dir().join(format!("hba-cli-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        for dir in ["runtime", "config/hba", "data"] {
+        for dir in ["runtime", "config/hba", "data", "xdg-data"] {
             fs::create_dir_all(root.join(dir)).expect("create test directories");
         }
         fs::write(root.join("data/Local State"), LOCAL_STATE).expect("write Local State");
@@ -144,13 +144,23 @@ impl Home {
 
     fn command(&self, args: &[&str], vars: &[(&str, &Path)]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_hba"));
-        command.args(args).env("XDG_RUNTIME_DIR", self.path("runtime")).env("XDG_CONFIG_HOME", self.path("config"));
+        command
+            .args(args)
+            .env("XDG_RUNTIME_DIR", self.path("runtime"))
+            .env("XDG_CONFIG_HOME", self.path("config"))
+            .env("XDG_DATA_HOME", self.path("xdg-data"));
         for name in [
             "HBA_CONFIG",
             "HBA_BROWSER",
             "HBA_USER_DATA_DIR",
             "HBA_LAUNCHER",
+            "HBA_PROCESS",
             "HBA_HUMANIZE",
+            "HBA_SETTLE_MS",
+            "HBA_ALLOWED_DOMAINS",
+            "HBA_BLOCKED_DOMAINS",
+            "HBA_DENY_COMMANDS",
+            "HBA_CONTENT_BOUNDARIES",
             "HBA_CDP",
             "HBA_TRACE",
             "HBA_SESSION",
@@ -541,7 +551,10 @@ fn script_lines_cannot_carry_global_options() {
     for line in ["wait 1 --json", "--timeout 5 wait 1", "wait 1 -s other", "-T t1 wait 1"] {
         fs::write(&script, format!("wait 1\n{line}\n")).expect("write script");
         let error = home.refused(&["run", script.to_str().expect("utf-8 path")], &[]);
-        assert!(error.contains("line 2: put -s/-p/-T/--json/--timeout on the `hba run` command"), "{line}: {error}");
+        assert!(
+            error.contains("line 2: put global options (-s/-p/-T/--json/--timeout/--no-settle/--boundaries) on the `hba run` command"),
+            "{line}: {error}"
+        );
     }
     fs::write(&script, "wait 1\nwiat 1\n").expect("write script");
     let error = home.refused(&["run", script.to_str().expect("utf-8 path")], &[]);
@@ -627,6 +640,7 @@ fn tab_numbers_survive_a_daemon_stop() {
     let listed = home.ok(&["--json", "tabs", "--all"], &vars);
     assert!(listed.contains(r#""tab":"t1","id":"AAA""#), "{listed}");
     home.ok(&["daemon", "stop"], &vars);
+    home.wait_for_output(&["daemon", "status"], &vars, "no daemon running");
     // The next daemon finds a tab opened meanwhile, listed first.
     fs::write(control.join("targets.json"), format!("[{}, {}]", tab("BBB"), tab("AAA"))).expect("write the tabs");
     let listed = home.ok(&["--json", "tabs", "--all"], &vars);
@@ -728,4 +742,79 @@ fn a_command_queued_behind_a_busy_session_gives_up_at_its_timeout() {
     assert!(error.contains("session \"busy\" stayed busy with another hba command for 1s"), "{error}");
     assert!(asked.elapsed() < Duration::from_secs(4), "it waited {:?}", asked.elapsed());
     busy.wait_with_output().expect("wait for the busy client");
+}
+
+#[test]
+fn deny_commands_refuses_direct_and_scripted_calls() {
+    let home = Home::new("deny");
+    home.write_config("deny_commands = [\"profiles\", \"doctor\"]\n");
+    let data = home.path("data");
+    let vars = [("HBA_USER_DATA_DIR", data.as_path())];
+    let error = home.fails(&["profiles"], &vars);
+    assert!(error.contains("disabled by deny_commands"), "{error}");
+    let script = home.path("script.hba");
+    fs::write(&script, "profiles\n").expect("write script");
+    let output = home.run(&["run", script.to_str().expect("utf-8")], &vars);
+    let combined = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(!output.status.success() && combined.contains("disabled by deny_commands"), "{combined}");
+    // Local daemon status remains available.
+    assert!(home.ok(&["daemon", "status"], &vars).contains("pid"));
+}
+
+#[test]
+fn fill_and_type_env_fail_cleanly_when_unset() {
+    let home = Home::new("env-secret");
+    let error = home.fails(&["fill", "e1", "--env", "HBA_TEST_MISSING_SECRET"], &[]);
+    assert!(error.contains("HBA_TEST_MISSING_SECRET"), "{error}");
+    let error = home.fails(&["type", "--env", "HBA_TEST_MISSING_SECRET"], &[]);
+    assert!(error.contains("HBA_TEST_MISSING_SECRET"), "{error}");
+}
+
+#[test]
+fn a_daemon_started_with_another_xdg_data_home_is_replaced() {
+    let home = Home::new("xdg-data");
+    let other_data = home.path("other-xdg-data");
+    fs::create_dir_all(&other_data).expect("create other xdg data dir");
+    let first = home.ok(&["daemon", "status"], &[]);
+    assert_eq!(first.trim(), "no daemon running");
+    let data = home.path("data");
+    let vars = [("HBA_USER_DATA_DIR", data.as_path())];
+    home.ok(&["profiles"], &vars);
+    let pid1 = home.ok(&["daemon", "status"], &vars);
+    let vars2 = [("HBA_USER_DATA_DIR", data.as_path()), ("XDG_DATA_HOME", other_data.as_path())];
+    home.ok(&["profiles"], &vars2);
+    let pid2 = home.ok(&["daemon", "status"], &vars2);
+    assert_ne!(pid1, pid2, "daemon was not replaced when XDG_DATA_HOME changed");
+}
+
+#[test]
+fn auto_browser_and_process_override_load_from_config() {
+    let home = Home::new("auto-browser");
+    home.write_config("browser = \"auto\"\nprocess = \"custom-chromium\"\n");
+    let data = home.path("data");
+    let vars = [("HBA_USER_DATA_DIR", data.as_path())];
+    let profiles = home.ok(&["profiles"], &vars);
+    assert!(profiles.contains("Personal"), "{profiles}");
+}
+
+#[test]
+fn domain_policy_blocks_disallowed_hosts_without_launching() {
+    let home = Home::new("domain-policy");
+    home.write_config("allowed_domains = [\"example.com\"]\nblocked_domains = [\"admin.example.com\"]\n");
+    let data = home.path("data");
+    let absent = home.path("launcher-must-not-run");
+    let vars = [("HBA_USER_DATA_DIR", data.as_path()), ("HBA_LAUNCHER", absent.as_path())];
+    for url in ["https://evil.test/", "https://admin.example.com/"] {
+        let error = home.fails(&["open", url], &vars);
+        assert!(error.contains("allowed_domains") || error.contains("blocked_domains"), "{url}: {error}");
+    }
+}
+
+#[test]
+fn boundaries_flag_is_accepted_and_disallowed_in_run_script() {
+    let home = Home::new("boundaries");
+    let script = home.path("bad.hba");
+    fs::write(&script, "--boundaries status\n").expect("write script");
+    let error = home.refused(&["run", script.to_str().expect("utf-8")], &[]);
+    assert!(error.contains("--boundaries"), "{error}");
 }

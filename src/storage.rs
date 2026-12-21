@@ -77,7 +77,18 @@ impl Cookie {
         }
         line
     }
+}
 
+/// Normalizes Playwright string `partitionKey` to Chromium's object form so comparisons match.
+fn normalize_partition_key(key: Option<&Value>) -> Option<Value> {
+    match key {
+        Some(Value::String(site)) => Some(json!({"topLevelSite": site, "hasCrossSiteAncestor": false})),
+        Some(other) => Some(other.clone()),
+        None => None,
+    }
+}
+
+impl Cookie {
     /// The `Network.CookieParam` that recreates this cookie. Host-only cookies are set through
     /// a URL, because an explicit domain would widen them to subdomains.
     fn param(&self) -> Value {
@@ -95,13 +106,8 @@ impl Cookie {
         if let Some(same_site) = &self.same_site {
             param["sameSite"] = json!(same_site);
         }
-        match &self.partition_key {
-            // Playwright writes the top-level site as a plain string.
-            Some(Value::String(site)) => {
-                param["partitionKey"] = json!({"topLevelSite": site, "hasCrossSiteAncestor": false});
-            }
-            Some(key) => param["partitionKey"] = key.clone(),
-            None => {}
+        if let Some(key) = normalize_partition_key(self.partition_key.as_ref()) {
+            param["partitionKey"] = key;
         }
         param
     }
@@ -110,6 +116,15 @@ impl Cookie {
     fn reaches(&self, host: &str) -> bool {
         domain_matches(&self.domain, host)
     }
+
+    /// Whether setting this cookie overwrites `other`: the same name, scope and partition.
+    fn replaces(&self, other: &Cookie) -> bool {
+        self.name == other.name
+            && self.path == other.path
+            && self.domain.eq_ignore_ascii_case(&other.domain)
+            && normalize_partition_key(self.partition_key.as_ref())
+                == normalize_partition_key(other.partition_key.as_ref())
+    }
 }
 
 /// Cookie domain matching (RFC 6265 §5.1.3), ignoring the leading dot of domain cookies.
@@ -117,16 +132,6 @@ fn domain_matches(domain: &str, host: &str) -> bool {
     let domain = domain.strip_prefix('.').unwrap_or(domain).to_ascii_lowercase();
     let host = host.to_ascii_lowercase();
     host == domain || host.strip_suffix(domain.as_str()).is_some_and(|rest| rest.ends_with('.'))
-}
-
-impl Cookie {
-    /// Whether setting this cookie overwrites `other`: the same name, scope and partition.
-    fn replaces(&self, other: &Cookie) -> bool {
-        self.name == other.name
-            && self.path == other.path
-            && self.domain.eq_ignore_ascii_case(&other.domain)
-            && self.partition_key == other.partition_key
-    }
 }
 
 /// The page's browser context (its profile).
@@ -150,6 +155,16 @@ pub async fn set_permission(page: &Page, descriptor: &Value, setting: &str, orig
 #[derive(Debug, Default)]
 pub struct Grants {
     list: Vec<Grant>,
+}
+
+impl Grants {
+    /// True when any active grant is held by `holder`.
+    pub fn has_holder(&self, holder: Holder) -> bool {
+        self.list.iter().any(|grant| match holder {
+            Holder::Perms => grant.perms,
+            Holder::Location => grant.location,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -257,25 +272,52 @@ pub async fn on_release(browser: &Browser, page: &Page) {
     reset_unheld(browser, grants.into_iter().map(|grant| grant.context).collect()).await.ok();
 }
 
-/// Removes the permission overrides of each of `contexts` in which no attached tab holds a grant.
-/// `Browser.resetPermissions` clears the profile's DevTools overrides only, so its own settings
-/// apply again; the protocol has no call that drops a single override.
+/// Removes the permission overrides of each of `contexts` and re-applies any grants still held
+/// by other attached tabs in that context, so revoking one tab's grant never leaves it elevated
+/// across the profile. `Browser.resetPermissions` clears DevTools overrides only.
 async fn reset_unheld(browser: &Browser, mut contexts: Vec<String>) -> Result<()> {
     contexts.sort_unstable();
     contexts.dedup();
     if contexts.is_empty() {
         return Ok(());
     }
+    let _gate = browser.permissions_gate.lock().await;
     let pages = browser.pages();
-    contexts.retain(|context| {
-        !pages.iter().any(|page| {
-            page.permissions.lock().expect("permissions lock").list.iter().any(|grant| grant.context == *context)
-        })
-    });
-    let calls = contexts
-        .iter()
-        .map(|context| browser.cdp.send("Browser.resetPermissions", json!({"browserContextId": context}), None));
-    join_all(calls).await.into_iter().collect::<Result<Vec<()>>>().map(drop)
+    let mut failure = None;
+    for context in contexts {
+        if let Err(error) =
+            browser.cdp.send("Browser.resetPermissions", json!({"browserContextId": context}), None).await
+        {
+            failure.get_or_insert(error);
+            continue;
+        }
+        let held: Vec<(Value, String)> = pages
+            .iter()
+            .flat_map(|page| {
+                page.permissions
+                    .lock()
+                    .expect("permissions lock")
+                    .list
+                    .iter()
+                    .filter(|grant| grant.context == context)
+                    .map(|grant| (grant.descriptor.clone(), grant.origin.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let regrants = held.iter().map(|(descriptor, origin)| {
+            browser.cdp.send(
+                "Browser.setPermission",
+                json!({"permission": descriptor, "setting": "granted", "origin": origin, "browserContextId": context}),
+                None,
+            )
+        });
+        for result in join_all(regrants).await {
+            if let Err(error) = result {
+                failure.get_or_insert(error);
+            }
+        }
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 /// Permission descriptors for a name: protocol and Playwright names such as `clipboardReadWrite`
@@ -325,6 +367,12 @@ fn cookie_url(page: &Page, flag: Option<&str>) -> Result<(String, String)> {
 #[derive(Deserialize)]
 struct Cookies {
     cookies: Vec<Cookie>,
+}
+
+/// `Network.setCookie` result.
+#[derive(Deserialize)]
+struct CookieSetResult {
+    success: bool,
 }
 
 /// Cookies the browser sends to `url`.
@@ -385,13 +433,24 @@ pub async fn cookies(cx: &mut Cx<'_>, args: CookiesArgs) -> Result<()> {
             if let Some(expires) = expires {
                 params["expires"] = json!(expires);
             }
-            page.cdp
-                .send("Network.setCookie", params, Some(&session))
+            let set: CookieSetResult = page
+                .cdp
+                .call("Network.setCookie", params, Some(&session))
                 .await
                 .with_context(|| format!("setting cookie {name}"))?;
+            if !set.success {
+                bail!(
+                    "{} did not keep cookie {name} (an expiry in the past, or SameSite=None without --secure)",
+                    cx.config()?.browser.name()
+                );
+            }
             let stored = site_cookies(&page, &host).await?;
             let path = path.as_deref().unwrap_or("/");
-            let Some(cookie) = stored.iter().find(|cookie| cookie.name == name && cookie.path == path) else {
+            let Some(cookie) = stored
+                .iter()
+                .find(|cookie| cookie.name == name && cookie.path == path && cookie.value == value)
+                .or_else(|| stored.iter().find(|cookie| cookie.name == name && cookie.path == path))
+            else {
                 bail!(
                     "{} did not keep cookie {name} (an expiry in the past, or SameSite=None without --secure)",
                     cx.config()?.browser.name()
@@ -400,15 +459,17 @@ pub async fn cookies(cx: &mut Cx<'_>, args: CookiesArgs) -> Result<()> {
             cx.say(format!("set {}", cookie.line()));
         }
         Some(CookiesOp::Rm { name }) => {
-            let matching = cookies_for(&page, &url).await?.into_iter().filter(|cookie| cookie.name == name).count();
-            if matching == 0 {
+            let matching: Vec<Cookie> =
+                cookies_for(&page, &url).await?.into_iter().filter(|cookie| cookie.name == name).collect();
+            if matching.is_empty() {
                 bail!(
                     "no cookie named {name} is sent to {}; `hba cookies` lists them",
                     crate::output::short_url(&url, 100)
                 );
             }
-            page.cdp.send("Network.deleteCookies", json!({"name": name, "url": url}), Some(&session)).await?;
-            cx.say(format!("removed {name} ({})", crate::output::count(matching, "cookie")));
+            let count = matching.len();
+            delete_cookies(&page, &session, &matching).await?;
+            cx.say(format!("removed {name} ({})", crate::output::count(count, "cookie")));
         }
         Some(CookiesOp::Clear) => {
             let cookies = site_cookies(&page, &host).await?;
@@ -618,8 +679,8 @@ fn stale_cookies(have: Vec<Cookie>, saved: &[Cookie]) -> Vec<Cookie> {
 async fn delete_cookies(page: &Page, session: &str, cookies: &[Cookie]) -> Result<()> {
     let deletions = cookies.iter().map(|cookie| {
         let mut params = json!({"name": cookie.name, "domain": cookie.domain, "path": cookie.path});
-        if let Some(key) = &cookie.partition_key {
-            params["partitionKey"] = key.clone();
+        if let Some(key) = normalize_partition_key(cookie.partition_key.as_ref()) {
+            params["partitionKey"] = key;
         }
         page.cdp.send("Network.deleteCookies", params, Some(session))
     });

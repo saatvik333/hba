@@ -8,7 +8,8 @@
 
 use std::fs;
 use std::io::{Read as _, Write as _};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::process::CommandExt;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -67,13 +68,22 @@ pub fn flag_hint(config: &Config) -> Option<String> {
     let name = config.browser.name();
     match config.browser {
         _ if config.ignores_port_flag() => None,
-        BrowserKind::Chrome => Some(format!(
-            "start {name} with --user-data-dir={} --remote-debugging-port=9222",
-            config.user_data_dir.display()
-        )),
-        BrowserKind::Helium | BrowserKind::Brave => {
-            Some(format!("add --remote-debugging-port=9222 to {} and restart {name}", config.flags_file().display()))
-        }
+        BrowserKind::Helium
+        | BrowserKind::Chrome
+        | BrowserKind::Chromium
+        | BrowserKind::Brave
+        | BrowserKind::Edge
+        | BrowserKind::Vivaldi
+        | BrowserKind::Opera => match config.browser {
+            BrowserKind::Chrome => Some(format!(
+                "start {name} with --user-data-dir={} --remote-debugging-port=9222",
+                config.user_data_dir.display()
+            )),
+            _ => Some(format!(
+                "add --remote-debugging-port=9222 to {} and restart {name}",
+                config.flags_file().display()
+            )),
+        },
     }
 }
 
@@ -114,22 +124,23 @@ pub fn discover(config: &Config) -> Result<Endpoint> {
             (port, Some(path.to_owned()), approval)
         }
     };
-    let inodes = listening_inodes(port)?;
+    let (inodes, host) = listening_inodes(port)?;
     if inodes.is_empty() {
         if approval {
             bail!(
-                "nothing listens on 127.0.0.1:{port} (stale DevToolsActivePort): {name} has remote debugging off; {}",
+                "nothing listens on {host}:{port} (stale DevToolsActivePort): {name} has remote debugging off; {}",
                 how_to_enable(config)
             );
         }
-        bail!("nothing listens on 127.0.0.1:{port}; {name} may have exited (stale DevToolsActivePort)");
+        bail!("nothing listens on {host}:{port}; {name} may have exited (stale DevToolsActivePort)");
     }
     if !owns_sockets(pid, &inodes) {
         bail!("the DevTools port {port} is not owned by {name} (pid {pid}); refusing to connect");
     }
+    let url_host = if host.is_ipv6() { format!("[{host}]") } else { host.to_string() };
     let ws_url = match path {
-        Some(path) => format!("ws://127.0.0.1:{port}{path}"),
-        None => version_url(port)?,
+        Some(path) => format!("ws://{url_host}:{port}{path}"),
+        None => version_url(host, port)?,
     };
     Ok(Endpoint { browser_id: id_of(&ws_url).to_owned(), ws_url, pid: Some(pid), approval })
 }
@@ -141,20 +152,21 @@ pub fn flag_port(pid: u32) -> Option<u16> {
 
 /// The browser WebSocket URL from `/json/version` on a verified port. The daemon runs on one
 /// thread, so the whole exchange is bounded.
-fn version_url(port: u16) -> Result<String> {
+fn version_url(host: IpAddr, port: u16) -> Result<String> {
     const LIMIT: Duration = Duration::from_secs(1);
+    const MAX_RESPONSE: usize = 64 << 10;
+    let url_host = if host.is_ipv6() { format!("[{host}]") } else { host.to_string() };
     let fail = || format!("reading the DevTools version endpoint on port {port}");
     let deadline = Instant::now() + LIMIT;
     let left = || match deadline.checked_duration_since(Instant::now()) {
         Some(left) if !left.is_zero() => Ok(left),
         _ => Err(anyhow!("{}: no answer within {}s", fail(), LIMIT.as_secs())),
     };
-    let mut stream =
-        TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), LIMIT).with_context(fail)?;
+    let mut stream = TcpStream::connect_timeout(&SocketAddr::from((host, port)), LIMIT).with_context(fail)?;
     stream.set_write_timeout(Some(left()?)).with_context(fail)?;
     stream
         .write_all(
-            format!("GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes(),
+            format!("GET /json/version HTTP/1.1\r\nHost: {url_host}:{port}\r\nConnection: close\r\n\r\n").as_bytes(),
         )
         .with_context(fail)?;
     // The DevTools server may keep the connection open, so read exactly Content-Length bytes.
@@ -166,6 +178,9 @@ fn version_url(port: u16) -> Result<String> {
         if read == 0 {
             bail!("{}: the connection closed early", fail());
         }
+        if response.len() + read > MAX_RESPONSE {
+            bail!("{}: response exceeded {} bytes", fail(), MAX_RESPONSE);
+        }
         response.extend_from_slice(&chunk[..read]);
         if let Some(body) = body_range(&response).with_context(fail)? {
             break body;
@@ -174,10 +189,11 @@ fn version_url(port: u16) -> Result<String> {
     let version: serde_json::Value = serde_json::from_slice(&response[body]).with_context(fail)?;
     let url = version["webSocketDebuggerUrl"].as_str().with_context(fail)?;
     let path = url
-        .strip_prefix(&format!("ws://127.0.0.1:{port}"))
+        .strip_prefix(&format!("ws://{url_host}:{port}"))
+        .or_else(|| url.strip_prefix(&format!("ws://127.0.0.1:{port}")))
         .with_context(|| format!("unexpected DevTools URL {url}"))?;
     parse_active_port(&format!("{port}\n{path}")).with_context(|| format!("unexpected DevTools URL {url}"))?;
-    Ok(url.to_owned())
+    Ok(format!("ws://{url_host}:{port}{path}"))
 }
 
 /// Where the body of an HTTP response is, once all its `Content-Length` bytes arrived.
@@ -208,11 +224,13 @@ fn parse_active_port(text: &str) -> Result<(u16, &str)> {
     Ok((port, path))
 }
 
-/// Inodes of the sockets listening on loopback `port` (none when nothing listens); refuses the
-/// port when any listener on it is a wildcard or public one.
-fn listening_inodes(port: u16) -> Result<Vec<u64>> {
+/// Inodes of the sockets listening on loopback `port` (none when nothing listens) plus the
+/// matched loopback address; refuses the port when any listener on it is a wildcard or public one.
+fn listening_inodes(port: u16) -> Result<(Vec<u64>, IpAddr)> {
     let wanted = format!("{port:04X}");
     let mut inodes = Vec::new();
+    let mut host = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let mut saw_v4 = false;
     let mut exposed = false;
     for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
         let Ok(text) = fs::read_to_string(table) else { continue };
@@ -226,7 +244,15 @@ fn listening_inodes(port: u16) -> Result<Vec<u64>> {
                 continue;
             }
             match address {
-                "0100007F" | "00000000000000000000000001000000" | "0000000000000000FFFF00000100007F" => {
+                "0100007F" | "0000000000000000FFFF00000100007F" => {
+                    saw_v4 = true;
+                    host = IpAddr::V4(Ipv4Addr::LOCALHOST);
+                    inodes.push(inode.parse().context("bad inode")?);
+                }
+                "00000000000000000000000001000000" => {
+                    if !saw_v4 {
+                        host = IpAddr::V6(Ipv6Addr::LOCALHOST);
+                    }
                     inodes.push(inode.parse().context("bad inode")?);
                 }
                 _ => exposed = true,
@@ -236,7 +262,7 @@ fn listening_inodes(port: u16) -> Result<Vec<u64>> {
     if exposed {
         bail!("port {port} listens beyond loopback; refusing to drive a browser exposed to the network");
     }
-    Ok(inodes)
+    Ok((inodes, host))
 }
 
 /// Whether process `pid` holds every socket in `inodes`.
@@ -252,16 +278,24 @@ fn owns_sockets(pid: u32, inodes: &[u64]) -> bool {
 /// The browser process holding the configured user data dir, from the `SingletonLock` link
 /// (`HOST-PID`) that Chromium keeps there while it runs.
 fn browser_pid(config: &Config) -> Option<u32> {
-    let link = fs::read_link(config.user_data_dir.join("SingletonLock")).ok()?;
+    browser_pid_in(&config.user_data_dir, &config.process_name)
+}
+
+fn browser_pid_in(user_data_dir: &std::path::Path, process: &str) -> Option<u32> {
+    let link = fs::read_link(user_data_dir.join("SingletonLock")).ok()?;
     let (host, pid) = link.to_str()?.rsplit_once('-')?;
     let pid = pid.parse().ok()?;
     let local = fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
-    (host == local.trim() && is_browser(pid, config.browser.process())).then_some(pid)
+    (host == local.trim() && is_browser(pid, process)).then_some(pid)
 }
 
-/// A browser process named `process`, not one of its children.
+/// A browser process named `process` owned by the current user, not one of its children.
 fn is_browser(pid: u32, process: &str) -> bool {
-    fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|comm| comm.trim_end() == process)
+    let my_uid = fs::metadata("/proc/self").ok().map(|m| m.uid());
+    let proc_uid = fs::metadata(format!("/proc/{pid}")).ok().map(|m| m.uid());
+    my_uid.is_some()
+        && my_uid == proc_uid
+        && fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|comm| comm.trim_end() == process)
         && !switches(pid).iter().any(|arg| arg.starts_with("--type="))
 }
 
@@ -279,6 +313,24 @@ fn switches(pid: u32) -> Vec<String> {
 /// True when a browser process holds this user data dir.
 pub fn running(config: &Config) -> bool {
     browser_pid(config).is_some()
+}
+
+/// True when a browser process named `process` holds `user_data_dir` (used by `browser = "auto"`).
+pub fn running_kind(user_data_dir: &std::path::Path, process: &str) -> bool {
+    browser_pid_in(user_data_dir, process).is_some()
+}
+
+/// Cheap check whether `user_data_dir` appears to have a live remote debugging endpoint.
+pub fn has_active_endpoint(user_data_dir: &std::path::Path, kind: BrowserKind) -> bool {
+    let Some(pid) = browser_pid_in(user_data_dir, kind.process()) else { return false };
+    match plan(flag_port(pid), kind == BrowserKind::Chrome) {
+        Plan::Fixed(port) => listening_inodes(port).is_ok_and(|(inodes, _)| owns_sockets(pid, &inodes)),
+        Plan::PortFile { .. } => fs::read_to_string(user_data_dir.join("DevToolsActivePort"))
+            .ok()
+            .and_then(|text| parse_active_port(&text).ok().map(|(port, _)| port))
+            .is_some_and(|port| listening_inodes(port).is_ok_and(|(inodes, _)| owns_sockets(pid, &inodes))),
+        Plan::Ignored => false,
+    }
 }
 
 /// Whether the remote debugging switch is on in the data dir's `Local State`, as the browser

@@ -15,20 +15,19 @@ hba snap -i                     # refs: - button "Sign in" [ref=e12]
 hba click e12                   # prints what changed (→ new URL, + popup t6, ! dialog, ! errors)
 hba fill e7 'me@example.com'
 hba snap -d                     # only what changed
-hba close                       # when done: closes your tabs, releases adopted ones
+hba close                       # when done: closes your tabs (--keep: leaves them to the user)
 ```
 - Refs (`e12`, in frames `f1e3`) come from the latest `snap`/`find` and die on navigation: re-snap.
   A Playwright selector works wherever a ref does: `'#id'`, `'text=Sign in'`,
   `'role=button[name="Save"]'`, `'internal:label="Email"i'` (`i`: any case, partial match).
-- `snap` flags: `-i` actions only, `-v` viewport, `-S e40` one subtree, `-d` diff, `--boxes`
-  coordinates. Long output spills to a file; files are deleted after a day.
-- Read: `hba find 'checkout'` (elements by text or name), `hba text [e40]`,
-  `hba get url|title|value|attr|html|inner|count|box|style|locator TARGET` (`locator`: a stable
-  selector), `hba is visible|enabled|checked|editable|focused TARGET` (prints true or false).
+- `snap` flags: `-i` actions only, `-c` compact (with `-i`, drops headings/landmarks), `-v` viewport, `-S e40` one subtree, `-d` diff, `--boxes` coordinates. Long output spills to a file; files are deleted after a day.
+- Read: `hba read [e40]` (main readable content), `hba find 'checkout'`, `hba text [e40]`,
+  `hba get url|title|value|attr|html|inner|count|box|style|locator TARGET`,
+  `hba is visible|enabled|checked|editable|focused TARGET` (prints true or false).
+- Global speed/safety flags: `--no-settle` skips post-action DOM quiet waits; `--boundaries` wraps untrusted page output in nonce markers.
 
 ## Acting
-`click` (`--count 2`, `--button right`, `--modifiers Control`), `hover`, `focus`, `fill` (`--submit`
-presses Enter), `type 'text' --into e5` (real key events), `press Enter` / `press Control+a Delete`,
+`click` (`--count 2`, `--button right`, `--modifiers Control`), `hover`, `focus`, `fill` (`--submit`, `--env VAR`), `type 'text' --into e5` (`--env VAR`, real key events), `press Enter` / `press Control+a Delete`,
 `check`/`uncheck`, `select e9 Pro`, `upload e4 ./file.pdf`, `drag e3 e8`, `scroll down 800`
 (`up|down|left|right|top|bottom`, `-e TARGET`, `--into-view`), `mouse click 120 300`.
 Actions wait until the element is actionable and name any blocker (`click --force` skips the
@@ -67,7 +66,7 @@ checks). `click`, `fill` and `press` take `-d` for a snapshot diff.
   `net mock '*/api/user' --body '{"name":"x"}'`, `net unroute`, `net har start` … `net har stop f.har`.
 - `hba perf metrics|vitals`, `perf trace start` … `perf trace stop t.json`, `perf profile start|stop`,
   `perf heap`, `perf coverage start|stop`.
-- `hba shot [path] [--full] [-e e5] [-a]` (`-a` labels refs), `hba pdf`. Shots work with the
+- `hba shot [path] [--full] [-e e5] [-a] [--diff BASELINE]` (`-a` labels refs; `--diff` highlights changes), `hba pdf`. Shots work with the
   browser's window hidden; captures past the viewport (`--full`, a tall `-e`) need it on screen.
 - `hba emulate --device 'iPhone 15' | --viewport 390x844 --dpr 3 --mobile | --tz Asia/Tokyo |
   --locale de-DE | --geo 48.85,2.35 | --scheme dark | --network slow3g | --cpu 4`; `--reset`.
@@ -90,6 +89,9 @@ checks). `click`, `fill` and `press` take `-d` for a snapshot diff.
 ## Rules
 - Input is real. Don't use JS shortcuts (`element.click()` via `js`) when a real action exists:
   they look automated.
+- Finish every task with `hba close`, or `hba close --keep` when the user should see the result
+  pages; either removes your tabs from the `hba` tab group. A session idle for 30 minutes is
+  ended like `--keep`: its next command finds no tab.
 - Errors say what to run next (re-snap, answer a dialog, adopt a tab). Exit code 1 = failed,
   2 = bad usage.
 - Login walls, MFA, captchas, purchases and anything irreversible: stop and ask the user.

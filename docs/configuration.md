@@ -13,13 +13,19 @@ variable stops the command with an error naming the file, key or variable.
 
 | File key | Variable | Default | Meaning |
 | --- | --- | --- | --- |
-| `browser` | `HBA_BROWSER` | `helium` | The browser to drive: `helium`, `chrome` or `brave`. It picks the defaults below, the process `hba` looks for and the names in messages. |
+| `browser` | `HBA_BROWSER` | `helium` | The browser to drive: `auto`, `helium`, `chrome`, `chromium`, `brave`, `edge`, `vivaldi` or `opera`. `auto` prefers a running browser with a live DevTools endpoint, then the first installed binary. |
+| `process` | `HBA_PROCESS` | the browser's | Override `/proc/PID/comm` for custom Chromium forks or repackaged builds. |
 | `user_data_dir` | `HBA_USER_DATA_DIR` | the browser's (see below) | The browser's user data directory: `Local State` lists its profiles, and the running browser holds its `SingletonLock`. |
 | `launcher` | `HBA_LAUNCHER` | the browser's (see below) | Command that starts the browser, or opens a window of another profile in the running browser. |
 | `default_profile` | | the browser's last-used profile | Profile for new tabs when no flag, variable, session or directory rule picks one. Display name or directory (`Default`, `Profile 3`). |
 | `humanize` | `HBA_HUMANIZE` | `auto` | Input timing. `auto`: curved mouse paths and typing rhythm on websites, instant on local, file and extension pages. `always` or `never`. |
-| `idle_minutes` | | `30` | The daemon exits after this many minutes with no command running; `0` keeps it running. In approval mode it stays while it holds a connection or a request awaiting Allow, since a new daemon means a new dialog. While the file does not load, the default applies. Tabs stay open either way. |
-| `tab_groups` | | `true` | Put agent tabs in a tab group titled `hba`, one per window, so you see where agents work. Needs hba's extension, written to `$XDG_DATA_HOME/hba/extension`: `hba` loads it into the browser's last-used profile itself (until the browser restarts); other profiles need it loaded once by hand with Load unpacked, and `hba` says so the first time. `false` turns grouping off. |
+| `settle_ms` | `HBA_SETTLE_MS` | `100` | DOM-quiet wait in milliseconds after input actions (0–10000). `0` or `--no-settle` skips the quiet wait for faster multi-step flows. |
+| `allowed_domains` | `HBA_ALLOWED_DOMAINS` | `[]` | Optional allowlist of host patterns (`example.com`, `*.example.com`, `*`). Empty allows all hosts. Comma-separated in `HBA_ALLOWED_DOMAINS`. |
+| `blocked_domains` | `HBA_BLOCKED_DOMAINS` | `[]` | Optional denylist of host patterns (overrides `allowed_domains`). Enforced on navigations and `Document` requests. |
+| `deny_commands` | `HBA_DENY_COMMANDS` | `[]` | Optional list of top-level command names to refuse (e.g. `["cdp", "cookies"]`). Enforced for direct calls and `hba run`. |
+| `content_boundaries` | `HBA_CONTENT_BOUNDARIES` | `false` | Wrap untrusted page-derived output in random-nonce boundary markers (`<<<HBA_UNTRUSTED_CONTENT_...>>>`). Same as `--boundaries`. |
+| `idle_minutes` | | `30` | The daemon exits after this many minutes with no command running; `0` keeps it running. In approval mode it stays while it holds a connection or a request awaiting Allow, since a new daemon means a new dialog. A session with no command for this long ends like `hba close --keep`: its tabs stay open, leave the `hba` group and become yours. While the file does not load, the default applies. Tabs stay open either way. |
+| `tab_groups` | | `true` | Put agent tabs in a tab group titled `hba`, one per window, so you see where agents work; a tab leaves it when its session closes, releases or ends it, and the group goes with its last tab. Needs hba's extension, written to `$XDG_DATA_HOME/hba/extension`: `hba` loads it into the browser's last-used profile itself (until the browser restarts); other profiles need it loaded once by hand with Load unpacked, and `hba` says so the first time. `false` turns grouping off. |
 | `[aliases]` | | | Short profile names: `work = "Client Work"` makes `-p work` pick that profile. |
 | `[workspaces]` | | | Directory to profile rules for new tabs. Keys must be absolute directories or start with `~/`. The longest matching directory wins; matching is by whole path components. |
 | | `HBA_CONFIG` | `$XDG_CONFIG_HOME/hba/config.toml` | The config file. When set, the file must exist. |
@@ -42,9 +48,13 @@ work = "Client Work"
 
 | `browser` | Process | Default `user_data_dir` | Default `launcher` | Flags file | Tested |
 | --- | --- | --- | --- | --- | --- |
-| `helium` | `helium` | `$XDG_CONFIG_HOME/net.imput.helium` | `helium-browser` | `helium-browser-flags.conf` | yes (Helium 156) |
-| `chrome` | `chrome` | `$XDG_CONFIG_HOME/google-chrome` | `google-chrome-stable` | `chrome-flags.conf` | yes (Chrome 156, throwaway profiles: the live suite with a flag, and approval mode with a person clicking Allow) |
-| `brave` | `brave` | `$XDG_CONFIG_HOME/BraveSoftware/Brave-Browser` | `brave` | `brave-flags.conf` | no: the defaults follow Brave's Linux packages and are unverified |
+| `helium` | `helium` | `$XDG_CONFIG_HOME/net.imput.helium` | `helium-browser` | `helium-browser-flags.conf` | yes (Helium 158) |
+| `chrome` | `chrome` | `$XDG_CONFIG_HOME/google-chrome` | `google-chrome-stable` | `chrome-flags.conf` | yes (Chrome 156+) |
+| `chromium` | `chromium` | `$XDG_CONFIG_HOME/chromium` | `chromium` | `chromium-flags.conf` | untested (Chromium defaults) |
+| `brave` | `brave` | `$XDG_CONFIG_HOME/BraveSoftware/Brave-Browser` | `brave` | `brave-flags.conf` | untested (Brave defaults) |
+| `edge` | `msedge` | `$XDG_CONFIG_HOME/microsoft-edge` | `microsoft-edge-stable` | `microsoft-edge-flags.conf` | untested (Edge defaults) |
+| `vivaldi` | `vivaldi-bin` | `$XDG_CONFIG_HOME/vivaldi` | `vivaldi-stable` | `vivaldi-flags.conf` | untested (Vivaldi defaults) |
+| `opera` | `opera` | `$XDG_CONFIG_HOME/opera` | `opera` | `opera-flags.conf` | untested (Opera defaults) |
 
 The flags file (under `$XDG_CONFIG_HOME`) is where the Arch Linux packages' launchers read extra
 flags; `hba doctor` reads it for its advice. Profile names in `default_profile`, `[aliases]` and

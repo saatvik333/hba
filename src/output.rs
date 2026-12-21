@@ -23,7 +23,11 @@ pub fn truncate(text: &str, max: usize) -> Cow<'_, str> {
 pub fn host_of(rest: &str) -> &str {
     let authority = authority_of(rest);
     if authority.starts_with('[') {
-        return authority.find(']').map_or(authority, |end| &authority[..=end]);
+        let Some(end) = authority.find(']') else { return authority };
+        let tail = &authority[end + 1..];
+        let valid_tail =
+            tail.is_empty() || tail.strip_prefix(':').is_some_and(|port| port.bytes().all(|b| b.is_ascii_digit()));
+        return if valid_tail { &authority[..=end] } else { authority };
     }
     match authority.rsplit_once(':') {
         Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => host,
@@ -33,7 +37,7 @@ pub fn host_of(rest: &str) -> &str {
 
 /// `host[:port]` of the text after `scheme:` (the leading `//` already removed), userinfo cut.
 fn authority_of(rest: &str) -> &str {
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
     authority.rsplit_once('@').map_or(authority, |(_, host)| host)
 }
 
@@ -46,11 +50,11 @@ pub fn web_origin(url: &str) -> Option<String> {
         return None;
     }
     let authority = authority_of(rest).to_ascii_lowercase();
-    if authority.is_empty() {
-        return None;
-    }
     let default_port = if scheme == "http" { ":80" } else { ":443" };
     let authority = authority.strip_suffix(default_port).unwrap_or(&authority);
+    if authority.is_empty() || host_of(authority).is_empty() {
+        return None;
+    }
     Some(format!("{scheme}://{authority}"))
 }
 
@@ -108,6 +112,11 @@ pub fn short_url(url: &str, max: usize) -> String {
 
 /// A JavaScript result for the terminal: strings raw, everything else as compact JSON.
 pub fn render_value(value: &Value, max: usize) -> String {
+    render_value_with_hint(value, max, "narrow the expression or raise --max")
+}
+
+/// Like [`render_value`], with a custom truncation hint (for commands without `--max`).
+pub fn render_value_with_hint(value: &Value, max: usize, hint: &str) -> String {
     let text = match value {
         Value::String(text) => text.clone(),
         Value::Null => "undefined".to_owned(),
@@ -118,7 +127,7 @@ pub fn render_value(value: &Value, max: usize) -> String {
         return text;
     }
     let mut cut: String = text.chars().take(max).collect();
-    let _ = write!(cut, "… ({total} chars; narrow the expression or raise --max)");
+    let _ = write!(cut, "… ({total} chars; {hint})");
     cut
 }
 
@@ -170,25 +179,77 @@ pub fn create(path: &Path) -> anyhow::Result<std::fs::File> {
     std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))
 }
 
-/// Creates or empties `path`, and the directories above it, as a file only its owner can read
-/// and write, for files holding secrets: saved logins, HAR files, response bodies, heap snapshots.
+/// Creates or replaces `path`, and the directories above it, as a brand-new inode only its owner
+/// can read and write (never following symlinks), for files holding secrets.
 pub fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    use std::os::unix::fs::OpenOptionsExt as _;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
-    // `mode` only applies to new files; an existing one may have been readable by others.
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    Ok(file)
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to follow symlink {}", path.display()),
+            ));
+        }
+        Ok(_) => std::fs::remove_file(path)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
 }
 
-/// Writes `bytes` to a file only its owner can read, replacing any earlier one.
+/// A sibling temporary path for atomic writes in the same directory as `path`.
+pub fn temp_sibling(path: &Path) -> std::path::PathBuf {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    path.with_file_name(format!(".{name}.tmp-{}-{:016x}", std::process::id(), fastrand::u64(..)))
+}
+
+/// Writes `bytes` to a sibling temp file (mode 0600, `create_new`) and atomically renames it to
+/// `path`, never following symlinks or reusing an existing inode.
 pub fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     use std::io::Write as _;
-    create_private(path)
-        .and_then(|mut file| file.write_all(bytes))
-        .with_context(|| format!("writing {}", path.display()))
+    use std::os::unix::fs::OpenOptionsExt as _;
+    if matches!(std::fs::symlink_metadata(path), Ok(meta) if meta.file_type().is_symlink()) {
+        anyhow::bail!("refusing to overwrite symlink {}", path.display());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let tmp = temp_sibling(path);
+    let write = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(error) = write {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error).with_context(|| format!("writing {}", path.display()));
+    }
+    Ok(())
+}
+
+/// Writes `bytes` atomically to `path` via a sibling temp file (keeping default permissions).
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let tmp = temp_sibling(path);
+    let write = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        file.write_all(bytes)?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(error) = write {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error).with_context(|| format!("writing {}", path.display()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -258,12 +319,18 @@ mod tests {
     fn private_files_are_owner_only_even_when_replacing() {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = std::env::temp_dir().join(format!("hba-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("new/state.json");
         write_private(&path, b"first").expect("written with its directories");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
         write_private(&path, b"secret").expect("replaced");
         let mode = std::fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
         assert_eq!((std::fs::read_to_string(&path).expect("read"), mode), ("secret".to_owned(), 0o600));
+        let link = dir.join("new/link.json");
+        std::os::unix::fs::symlink(&path, &link).expect("symlink");
+        assert!(write_private(&link, b"bad").is_err(), "must refuse symlinks");
+        assert!(create_private(&link).is_err(), "must refuse symlinks");
+        assert_eq!(std::fs::read_to_string(&path).expect("target untouched"), "secret");
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
@@ -274,6 +341,9 @@ mod tests {
         assert_eq!(web_origin("http://example.com:80").as_deref(), Some("http://example.com"));
         assert_eq!(web_origin("file:///tmp/a"), None);
         assert_eq!(web_origin("https:///nohost"), None);
+        assert_eq!(web_origin("http://:80/"), None);
+        assert_eq!(web_origin("https://:443/"), None);
+        assert_eq!(web_origin("https://evil.com\\@localhost/").as_deref(), Some("https://evil.com"));
         assert_eq!(web_origin("about:blank"), None);
     }
 
@@ -282,6 +352,8 @@ mod tests {
         assert_eq!(web_host("https://a.b.test:8443/x").as_deref(), Some("a.b.test"));
         assert_eq!(web_host("http://u@[::1]:3000/").as_deref(), Some("[::1]"));
         assert_eq!(web_host("http://[::1]/").as_deref(), Some("[::1]"));
+        assert_eq!(host_of("[::1]evil.com/"), "[::1]evil.com");
+        assert_eq!(host_of("evil.com\\@localhost/"), "evil.com");
         assert_eq!(host_of("localhost.evil.com/"), "localhost.evil.com");
         assert_eq!(host_of("user@localhost:3000?x"), "localhost");
         assert_eq!(host_of("localhost:evil/"), "localhost:evil");

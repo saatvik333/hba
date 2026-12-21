@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::{Value, json};
 
 use super::{Arg, Element, NotFound, Page, World};
@@ -41,9 +41,9 @@ impl Page {
             let frame = self.frame_by_seq(seq).ok_or_else(|| {
                 NotFound(format!("ref {reference} is not on the page any more (frame f{seq} is gone); run `hba snap`"))
             })?;
-            let world = self
-                .snapshot_world(&frame)
-                .with_context(|| format!("ref {reference} is from an earlier page; run `hba snap` for fresh refs"))?;
+            let world = self.snapshot_world(&frame).ok_or_else(|| {
+                NotFound(format!("ref {reference} is from an earlier page; run `hba snap` for fresh refs"))
+            })?;
             let object = self.ref_object(&world, &reference).await?.ok_or_else(|| {
                 NotFound(format!("ref {reference} is not on the page any more; run `hba snap` for fresh refs"))
             })?;

@@ -91,20 +91,91 @@ pub async fn move_to(page: &Page, to: (f64, f64), human: bool) -> Result<Moved<'
     Ok(Moved(last.map(|ack| Box::pin(ack) as Pin<Box<dyn Future<Output = Result<()>> + Send + '_>>)))
 }
 
+/// Releases `keys` (in reverse order) and optional mouse `button` when dropped, unless
+/// disarmed or a dialog is blocking the page.
+struct InputGuard {
+    cdp: crate::cdp::Cdp,
+    page: std::sync::Arc<Page>,
+    keys: Vec<Key>,
+    mouse: Option<(MouseButton, f64, f64, u8)>,
+    armed: bool,
+}
+
+impl InputGuard {
+    fn new(page: &Page) -> Self {
+        Self { cdp: page.cdp.clone(), page: page.arc(), keys: Vec::new(), mouse: None, armed: true }
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for InputGuard {
+    fn drop(&mut self) {
+        if !self.armed || (self.keys.is_empty() && self.mouse.is_none()) || self.page.dialog().is_some() {
+            return;
+        }
+        let Ok(session) = self.page.session() else { return };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        let (cdp, page, keys, mouse) =
+            (self.cdp.clone(), std::sync::Arc::clone(&self.page), std::mem::take(&mut self.keys), self.mouse.take());
+        let handle = runtime.spawn(async move {
+            if let Some((button, x, y, buttons)) = mouse
+                && page.dialog().is_none()
+            {
+                let _ = cdp
+                    .send(
+                        "Input.dispatchMouseEvent",
+                        json!({"type": "mouseReleased", "x": x, "y": y, "button": button.cdp(),
+                               "buttons": buttons, "clickCount": 1, "pointerType": "mouse"}),
+                        Some(&session),
+                    )
+                    .await;
+            }
+            let mut modifiers = keys.iter().fold(0, |mask, key| mask | keyboard::modifier_bit(&key.key));
+            for key in keys.iter().rev() {
+                if page.dialog().is_some() {
+                    break;
+                }
+                modifiers &= !keyboard::modifier_bit(&key.key);
+                let _ = cdp
+                    .send(
+                        "Input.dispatchKeyEvent",
+                        json!({"type": "keyUp", "modifiers": modifiers, "windowsVirtualKeyCode": key.key_code,
+                               "code": key.code, "key": key.key, "location": key.location, "isKeypad": key.is_keypad()}),
+                        Some(&session),
+                    )
+                    .await;
+            }
+        });
+        crate::undo::track(handle);
+    }
+}
+
 /// Presses and releases a mouse button `count` times at the current pointer position, with the
 /// keys of the `modifiers` mask held down around the clicks, as a hand on the keyboard does.
 pub async fn click(page: &Page, button: MouseButton, count: u8, modifiers: i64, human: bool) -> Result<()> {
     let keys = modifier_keys(modifiers)?;
-    hold(page, &keys).await?;
+    let mut guard = InputGuard::new(page);
+    hold(page, &keys, &mut guard).await?;
     if human && !keys.is_empty() {
         pause(20, 60).await;
     }
-    let clicked = clicks(page, button, count, modifiers, human).await;
-    let released = release(page, &keys).await;
+    let clicked = clicks(page, button, count, modifiers, human, &mut guard).await;
+    let released = if page.dialog().is_none() { release(page, &guard.keys).await } else { Ok(()) };
+    guard.disarm();
     clicked.and(released)
 }
 
-async fn clicks(page: &Page, button: MouseButton, count: u8, modifiers: i64, human: bool) -> Result<()> {
+async fn clicks(
+    page: &Page,
+    button: MouseButton,
+    count: u8,
+    modifiers: i64,
+    human: bool,
+    guard: &mut InputGuard,
+) -> Result<()> {
     let (x, y) = page.mouse();
     let held = page.buttons();
     for click_count in 1..=count {
@@ -114,10 +185,12 @@ async fn clicks(page: &Page, button: MouseButton, count: u8, modifiers: i64, hum
                    "clickCount": click_count, "modifiers": modifiers, "force": 0.5, "pointerType": "mouse"}),
         )
         .await?;
+        guard.mouse = Some((button, x, y, held));
         if human {
             pause(35, 95).await;
         }
         if page.dialog().is_some() {
+            guard.mouse = None;
             return Ok(()); // The press itself opened a dialog; the page is blocked until it is handled.
         }
         page.input(
@@ -126,6 +199,7 @@ async fn clicks(page: &Page, button: MouseButton, count: u8, modifiers: i64, hum
                    "clickCount": click_count, "modifiers": modifiers, "pointerType": "mouse"}),
         )
         .await?;
+        guard.mouse = None;
         if page.dialog().is_some() {
             return Ok(());
         }
@@ -145,12 +219,13 @@ fn modifier_keys(mask: i64) -> Result<Vec<Key>> {
         .collect()
 }
 
-/// Puts modifier `keys` down, in order.
-async fn hold(page: &Page, keys: &[Key]) -> Result<()> {
+/// Puts modifier `keys` down, in order, recording each in `guard` so cancellation releases it.
+async fn hold(page: &Page, keys: &[Key], guard: &mut InputGuard) -> Result<()> {
     let mut modifiers = 0;
     for key in keys {
         modifiers |= keyboard::modifier_bit(&key.key);
         key_event(page, key, true, modifiers).await?;
+        guard.keys.push(key.clone());
     }
     Ok(())
 }
@@ -268,21 +343,34 @@ pub async fn press(page: &Page, chord: &Chord, human: bool) -> Result<()> {
 /// `hold_ms` (milliseconds) when given. A dialog the key opens blocks the page until it is
 /// handled, so what is down then stays down.
 async fn stroke(page: &Page, held: &[Key], key: &Key, hold_ms: Option<(u64, u64)>) -> Result<()> {
-    hold(page, held).await?;
+    let mut guard = InputGuard::new(page);
+    hold(page, held, &mut guard).await?;
     let modifiers = held.iter().fold(0, |mask, key| mask | keyboard::modifier_bit(&key.key));
-    key_event(page, key, true, modifiers).await?;
-    if let Some((min, max)) = hold_ms {
-        pause(min, max).await;
+    let pressed = key_event(page, key, true, modifiers).await;
+    if pressed.is_ok() {
+        guard.keys.push(key.clone());
+        if let Some((min, max)) = hold_ms {
+            pause(min, max).await;
+        }
+        if page.dialog().is_none() {
+            let up = key_event(page, key, false, modifiers).await;
+            guard.keys.pop();
+            let rel = release(page, held).await;
+            guard.disarm();
+            return up.and(rel);
+        }
+        guard.disarm();
+        return Ok(());
     }
-    if page.dialog().is_none() {
-        key_event(page, key, false, modifiers).await?;
-    }
-    release(page, held).await
+    let rel = release(page, held).await;
+    guard.disarm();
+    pressed.and(rel)
 }
 
 /// Types text with key events, Shift held for capitals and symbols; characters outside the
 /// layout are inserted as text.
 pub async fn type_text(page: &Page, text: &str, delay: Option<u64>, human: bool) -> Result<()> {
+    let text = text.replace("\r\n", "\n");
     let shift = keyboard::key("Shift", false)?;
     let mut buffer = [0; 4];
     let total = text.chars().count();

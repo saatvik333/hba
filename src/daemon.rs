@@ -87,6 +87,12 @@ async fn serve() -> Result<()> {
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
             _ = tick.tick() => {
                 let limit = hub.config().map_or(Some(crate::config::DEFAULT_IDLE), |config| config.idle);
+                if let Some(limit) = limit
+                    && !hub.idle_sessions(limit).is_empty()
+                {
+                    // In the set, so an exit right after waits for it.
+                    connections.spawn(Arc::clone(&hub).hand_back_idle(limit));
+                }
                 let idle = hub.activity.lock().expect("activity lock").idle(Instant::now());
                 // Every new connection in approval mode is another dialog for the user.
                 if limit.is_some_and(|limit| idle > limit) && !hub.holds_approval() {
@@ -130,6 +136,8 @@ pub struct Hub {
     source: Arc<Source>,
     pub started: Instant,
     activity: Mutex<Activity>,
+    /// When each session's last command ended; sessions without one count from `started`.
+    used: Mutex<HashMap<String, Instant>>,
     pub stop: Notify,
 }
 
@@ -145,6 +153,7 @@ impl Hub {
             source: Arc::new(Source::new()),
             started: Instant::now(),
             activity: Mutex::new(Activity { running: 0, since: Instant::now() }),
+            used: Mutex::new(HashMap::new()),
             stop: Notify::new(),
         }
     }
@@ -168,6 +177,35 @@ impl Hub {
         launch_profile: impl FnOnce() -> Option<String>,
         approval_wait: Duration,
     ) -> Result<Arc<Browser>> {
+        self.connect(launch_profile, approval_wait, true).await
+    }
+
+    /// The running browser if one holds the configured user data dir; never launches it.
+    /// Returns `Err` when the browser is running with a broken or unverified DevTools endpoint.
+    pub async fn running_browser(&self, approval_wait: Duration) -> Result<Option<Arc<Browser>>> {
+        if let Some(browser) = self.connected().await {
+            let config = self.config()?;
+            if browser.config().same_browser(&config) {
+                if browser.set_config(config) {
+                    browser.sync_routes().await;
+                }
+                return Ok(Some(browser));
+            }
+        }
+        let config = self.config()?;
+        match crate::endpoint::discover_off_thread(&config).await {
+            Ok(_) => self.connect(|| None, approval_wait, false).await.map(Some),
+            Err(error) if crate::endpoint::running(&config) => Err(error),
+            Err(_) => Ok(None),
+        }
+    }
+
+    async fn connect(
+        &self,
+        launch_profile: impl FnOnce() -> Option<String>,
+        approval_wait: Duration,
+        launch: bool,
+    ) -> Result<Arc<Browser>> {
         let deadline = tokio::time::Instant::now() + approval_wait;
         let mut launch_profile = Some(launch_profile);
         let mut profile = None;
@@ -178,14 +216,20 @@ impl Hub {
             let config = self.config()?;
             if let Some(browser) = slot.as_ref().filter(|browser| browser.is_connected()) {
                 if browser.config().same_browser(&config) {
-                    browser.set_config(config);
+                    if browser.set_config(config) {
+                        browser.sync_routes().await;
+                    }
                     return Ok(Arc::clone(browser));
                 }
                 // The config file now names another browser or data directory.
                 browser.cdp.close();
             }
             let profile: &Option<String> = profile.get_or_insert_with(|| launch_profile.take().and_then(|hint| hint()));
-            let endpoint = crate::endpoint::ensure_running(&config, profile.as_deref(), deadline).await?;
+            let endpoint = if launch {
+                crate::endpoint::ensure_running(&config, profile.as_deref(), deadline).await?
+            } else {
+                crate::endpoint::discover_off_thread(&config).await?
+            };
             let name = config.browser.name();
             let socket = if endpoint.approval {
                 match self.approval(&endpoint.ws_url, waited.as_ref()) {
@@ -344,7 +388,7 @@ impl Hub {
             return;
         }
         let reply = match admit(&line, &DAEMON_ENV) {
-            Ok(request) => match self.execute(request, hung_up(read)).await {
+            Ok(request) => match Box::pin(self.execute(request, hung_up(read))).await {
                 Some(reply) => reply,
                 None => return,
             },
@@ -365,10 +409,83 @@ impl Hub {
         Arc::clone(locks.entry(session.to_owned()).or_default())
     }
 
+    /// Locks every session in `names` except `current`, in sorted order so concurrent callers
+    /// never deadlock.
+    pub async fn lock_sessions(
+        &self,
+        names: &[String],
+        current: &str,
+        timeout: Duration,
+    ) -> Result<Vec<tokio::sync::OwnedMutexGuard<()>>> {
+        let mut others: Vec<&str> = names.iter().map(String::as_str).filter(|name| *name != current).collect();
+        others.sort_unstable();
+        others.dedup();
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut guards = Vec::with_capacity(others.len());
+        for name in others {
+            let lock = self.session_lock(name);
+            let guard = tokio::time::timeout_at(deadline, lock.lock_owned())
+                .await
+                .with_context(|| format!("session {name:?} stayed busy with another hba command"))?;
+            guards.push(guard);
+        }
+        Ok(guards)
+    }
+
+    /// Sessions holding tabs with no command for longer than `limit`.
+    fn idle_sessions(&self, limit: Duration) -> Vec<String> {
+        let now = Instant::now();
+        let mut used = self.used.lock().expect("used lock");
+        let store = self.store.lock().expect("store lock");
+        used.retain(|name, _| store.sessions.contains_key(name));
+        store
+            .sessions
+            .iter()
+            .filter(|(name, session)| {
+                let since = used.get(*name).copied().unwrap_or(self.started);
+                !session.tabs.is_empty() && now.saturating_duration_since(since) > limit
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// Hands the tabs of sessions idle past `limit` to the user: open, out of the `hba` group, no
+    /// longer the session's. An agent that ended without `hba close` leaves no group behind.
+    async fn hand_back_idle(self: Arc<Self>, limit: Duration) {
+        let Some(browser) = self.connected().await else { return };
+        for name in self.idle_sessions(limit) {
+            let lock = self.session_lock(&name);
+            // A command got there first: the session is in use again.
+            let Ok(_guard) = lock.try_lock() else { continue };
+            // Re-check under the lock: a fast command may have finished since `idle_sessions`.
+            let still_idle = {
+                let used = self.used.lock().expect("used lock");
+                let store = self.store.lock().expect("store lock");
+                let has_tabs = store.sessions.get(&name).is_some_and(|session| !session.tabs.is_empty());
+                let since = used.get(&name).copied().unwrap_or(self.started);
+                has_tabs && Instant::now().saturating_duration_since(since) > limit
+            };
+            if !still_idle {
+                continue;
+            }
+            match crate::tabs::end_sessions(&self.store, &browser, std::slice::from_ref(&name), true).await {
+                Ok(ended) => {
+                    let tabs = crate::output::count(ended.released, "tab");
+                    eprintln!("hba daemon: session {name:?} was idle; handed its {tabs} to the user");
+                    if let Some(note) = ended.note {
+                        eprintln!("hba daemon: {note}");
+                    }
+                }
+                Err(error) => eprintln!("hba daemon: handing session {name:?}'s tabs to the user: {error:#}"),
+            }
+        }
+    }
+
     /// Runs a request. `None` when the client went away first (Ctrl-C, killed by its caller):
     /// the command is cancelled, so it no longer holds the session.
     async fn execute(self: &Arc<Self>, request: Request, hung_up: impl Future<Output = ()>) -> Option<Reply> {
-        let _running = Running::new(&self.activity);
+        let local = request.command.is_local();
+        let _running = (!local).then(|| Running::new(&self.activity));
         let timeout = match request.timeout_secs {
             None => TIMEOUT,
             Some(secs) => match Duration::try_from_secs_f64(secs) {
@@ -392,6 +509,8 @@ impl Hub {
             tab_flag: request.tab,
             json: request.json,
             timeout,
+            no_settle: request.no_settle,
+            boundaries: request.boundaries,
             out: String::new(),
             touched: Vec::new(),
         };
@@ -399,7 +518,7 @@ impl Hub {
         let name = if *crate::trace::ENABLED { command_name(&request.command) } else { String::new() };
         let mut hung_up = std::pin::pin!(hung_up);
         // Commands of one session run in order.
-        let locked = if request.command.is_local() {
+        let locked = if local {
             Some(Ok(None))
         } else {
             tokio::select! {
@@ -417,11 +536,18 @@ impl Hub {
             ))),
             Some(Ok(_guard)) => {
                 crate::trace!("{} {name} started", cx.session);
-                let outcome = tokio::select! {
-                    outcome = crate::commands::run(&mut cx, request.command) => Some(outcome),
-                    () = &mut hung_up => None,
-                };
+                // Wait for any Undo guards dropped on cancellation before releasing the session lock.
+                let outcome = Box::pin(crate::undo::scope(async {
+                    tokio::select! {
+                        outcome = crate::commands::run(&mut cx, request.command) => Some(outcome),
+                        () = &mut hung_up => None,
+                    }
+                }))
+                .await;
                 cx.release();
+                if !local {
+                    self.used.lock().expect("used lock").insert(cx.session.clone(), Instant::now());
+                }
                 outcome
             }
         };
@@ -640,6 +766,8 @@ pub struct Cx<'a> {
     pub tab_flag: Option<String>,
     pub json: bool,
     pub timeout: Duration,
+    pub no_settle: bool,
+    pub boundaries: bool,
     pub out: String,
     touched: Vec<Arc<Page>>,
 }
@@ -653,6 +781,27 @@ impl Cx<'_> {
         }
     }
 
+    pub fn boundaries_enabled(&self) -> bool {
+        self.boundaries || self.config().is_ok_and(|config| config.content_boundaries)
+    }
+
+    pub fn say_untrusted(&mut self, text: &str, source: &str) {
+        if self.boundaries_enabled() {
+            let wrapped = crate::policy::wrap_untrusted(text, source);
+            self.say(wrapped);
+        } else {
+            self.say(text);
+        }
+    }
+
+    pub fn settle_cap(&self) -> Duration {
+        if self.no_settle {
+            Duration::ZERO
+        } else {
+            self.config().map_or(crate::config::DEFAULT_SETTLE, |config| config.settle)
+        }
+    }
+
     pub fn path(&self, path: &Path) -> PathBuf {
         crate::client::absolute(&self.cwd, path)
     }
@@ -663,11 +812,13 @@ impl Cx<'_> {
 
     /// A new file in the runtime directory, e.g. for screenshots. Those older than a day go.
     pub fn artifact(&self, stem: &str, extension: &str) -> Result<PathBuf> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = self.hub.runtime.join(FILES);
         std::fs::create_dir_all(&dir)?;
         prune_artifacts(&dir, SystemTime::now());
         let stamp = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
-        Ok(dir.join(format!("{}-{stem}-{stamp}.{extension}", self.session)))
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(dir.join(format!("{}-{stem}-{stamp}-{seq}.{extension}", self.session)))
     }
 
     pub fn session_data(&self) -> Session {
@@ -686,6 +837,10 @@ impl Cx<'_> {
 
     pub async fn browser(&self) -> Result<Arc<Browser>> {
         self.hub.browser(|| self.profile_dir_hint(), self.timeout).await
+    }
+
+    pub async fn running_browser(&self) -> Result<Option<Arc<Browser>>> {
+        self.hub.running_browser(self.timeout).await
     }
 
     fn profile_dir_hint(&self) -> Option<String> {
@@ -767,7 +922,7 @@ impl Cx<'_> {
     /// read what hba recorded.
     pub async fn page_with_dialog(&mut self) -> Result<Arc<Page>> {
         // Checked before connecting, so a session without tabs never starts the browser.
-        if self.tab_flag.is_none() && self.session_data().current.is_none() {
+        if self.session_data().tabs.is_empty() {
             bail!("session {:?} has no tab; `hba open URL` creates one", self.session);
         }
         let browser = self.browser().await?;
@@ -806,7 +961,7 @@ impl Cx<'_> {
 
     /// Releases the remote objects the command held (a busy renderer's answer is not awaited),
     /// and saves the tab numbers it handed out.
-    fn release(&mut self) {
+    pub fn release(&mut self) {
         for page in self.touched.drain(..) {
             page.release();
         }
@@ -826,13 +981,13 @@ impl Cx<'_> {
     /// took over the user's view, the tab they were looking at is shown again.
     pub async fn adopt_popups(&mut self, browser: &Arc<Browser>, page: &Page, mut watch: PopupWatch) -> Result<()> {
         let Some(opener) = page.page_target() else { return Ok(()) };
-        let popups = popups_of(&mut watch.events, &opener);
+        let (popups, new_tabs) = popups_of(&mut watch.events, &opener);
         if popups.is_empty() {
             return Ok(());
         }
         let mut grouped = Vec::new();
         for popup in &popups {
-            if let Some(tab) = browser.tab_of_page(&popup.target_id, &popup.url).await? {
+            if let Some(tab) = browser.tab_of_page(&popup.target_id, &popup.url, &new_tabs).await? {
                 self.update_session(|session| session.add(&tab, false))?;
                 let label = self.tab_number(&tab);
                 let url = browser.tab_info(&tab).await?.map_or_else(|| popup.url.clone(), |info| info.url);
@@ -858,7 +1013,7 @@ impl Cx<'_> {
         if pages.is_empty() {
             return;
         }
-        let note = match crate::extensions::groups::add(browser, via, pages).await {
+        let note = match crate::extensions::groups::add(browser, via, pages, &self.hub.store).await {
             Ok(hint) => hint,
             Err(error) => Some(format!("tabs are not grouped: {error:#}")),
         };
@@ -883,17 +1038,21 @@ fn shown_tabs(tabs: &[TargetInfo]) -> Vec<String> {
         .collect()
 }
 
-/// Pages `opener` opened, among the target events received so far. Events a slow reader missed
-/// are skipped, not the ones after them.
-fn popups_of(events: &mut broadcast::Receiver<TargetEvent>, opener: &str) -> Vec<Arc<TargetInfo>> {
+/// Pages `opener` opened, and tab targets created meanwhile, among the target events received
+/// so far. Events a slow reader missed are skipped, not the ones after them.
+fn popups_of(events: &mut broadcast::Receiver<TargetEvent>, opener: &str) -> (Vec<Arc<TargetInfo>>, Vec<String>) {
     let mut popups = Vec::new();
+    let mut new_tabs = Vec::new();
     loop {
         match events.try_recv() {
             Ok(TargetEvent::Created(info)) if info.kind == "page" && info.opener_id.as_deref() == Some(opener) => {
                 popups.push(info);
             }
+            Ok(TargetEvent::Created(info)) if info.kind == "tab" => {
+                new_tabs.push(info.target_id.clone());
+            }
             Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
-            Err(_) => return popups,
+            Err(_) => return (popups, new_tabs),
         }
     }
 }
@@ -1026,7 +1185,7 @@ mod tests {
         for event in [page("A", "other"), page("B", "other"), page("P", "me")] {
             events.send(event).expect("send");
         }
-        let popups = popups_of(&mut watch, "me");
+        let (popups, _) = popups_of(&mut watch, "me");
         let found: Vec<&str> = popups.iter().map(|info| info.target_id.as_str()).collect();
         assert_eq!(found, ["P"]);
     }

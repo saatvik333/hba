@@ -19,7 +19,6 @@ use crate::cli::{PerfOp, StartStop};
 use crate::daemon::Cx;
 use crate::output;
 use crate::page::Page;
-use crate::undo::Undo;
 
 /// Categories the developer tools' Performance panel records, so the trace opens there with every track.
 const TRACE_CATEGORIES: [&str; 13] = [
@@ -55,9 +54,26 @@ pub struct State {
 }
 
 impl State {
-    /// Whether a CPU profile is recording (coverage must then leave the Profiler enabled).
-    pub(super) fn profiling(&self) -> bool {
-        self.profile.is_some()
+    /// Whether a CPU profile is recording on `session` (coverage must then leave the Profiler enabled).
+    pub(super) fn profiling(&self, session: &str) -> bool {
+        self.profile.as_deref() == Some(session)
+    }
+
+    /// Clears state tied to a detached session, or all state when `session` is `None`.
+    pub fn on_detached(&mut self, session: Option<&str>) {
+        let matches = |s: &Arc<str>| session.is_none_or(|target| &**s == target);
+        if self.metrics.as_ref().is_some_and(|r| matches(&r.session)) {
+            self.metrics = None;
+        }
+        if self.trace.as_ref().is_some_and(|t| matches(&t.session)) {
+            self.trace = None;
+        }
+        if self.profile.as_ref().is_some_and(matches) {
+            self.profile = None;
+        }
+        if self.coverage.as_ref().is_some_and(|c| matches(&c.session)) {
+            self.coverage = None;
+        }
     }
 }
 
@@ -90,14 +106,20 @@ pub fn on_event(page: &Page, event: &Event) {
             let Ok(complete) = event.parse::<Complete>() else {
                 return;
             };
-            let waiter = page
-                .devtools
-                .lock()
-                .expect("devtools lock")
-                .trace
-                .as_mut()
-                .filter(|trace| event.session.as_deref() == Some(&*trace.session))
-                .and_then(|trace| trace.complete.take());
+            let waiter = {
+                let mut state = page.devtools.lock().expect("devtools lock");
+                let matches =
+                    state.trace.as_ref().is_some_and(|trace| event.session.as_deref() == Some(&*trace.session));
+                if !matches {
+                    None
+                } else if let Some(waiter) = state.trace.as_mut().and_then(|trace| trace.complete.take()) {
+                    Some(waiter)
+                } else {
+                    // Chromium ended tracing on its own (buffer full, DevTools closed it); free the slot.
+                    state.trace = None;
+                    None
+                }
+            };
             // A stream nobody waits for (its `stop` gave up) would keep the whole trace in the browser.
             let unclaimed = match waiter {
                 Some(waiter) => waiter.send(complete.stream).err().flatten(),
@@ -161,18 +183,24 @@ async fn metrics(cx: &mut Cx<'_>, page: &Page) -> Result<()> {
         value: f64,
     }
     let session = page.session()?;
-    let previous =
-        page.devtools.lock().expect("devtools lock").metrics.take().filter(|reading| reading.session == session);
+    let previous = page
+        .devtools
+        .lock()
+        .expect("devtools lock")
+        .metrics
+        .as_ref()
+        .filter(|reading| reading.session == session)
+        .map(|reading| (reading.at, reading.values.clone()));
     if previous.is_none() {
         page.cdp.send("Performance.enable", json!({"timeDomain": "timeTicks"}), Some(&session)).await?;
     }
     let metrics: Metrics = page.cdp.call("Performance.getMetrics", json!({}), Some(&session)).await?;
     let values: BTreeMap<String, f64> = metrics.metrics.into_iter().map(|metric| (metric.name, metric.value)).collect();
     let output = if cx.json {
-        let since = previous.as_ref().map(|reading| reading.at.elapsed().as_secs_f64());
+        let since = previous.as_ref().map(|(at, _)| at.elapsed().as_secs_f64());
         vec![serde_json::to_string(&json!({"metrics": values, "previousSecondsAgo": since}))?]
     } else {
-        metric_lines(&values, previous.as_ref().map(|reading| (&reading.values, reading.at.elapsed())))
+        metric_lines(&values, previous.as_ref().map(|(at, prev)| (prev, at.elapsed())))
     };
     page.devtools.lock().expect("devtools lock").metrics = Some(Reading { session, at: Instant::now(), values });
     for line in output {
@@ -255,11 +283,11 @@ async fn trace_stop(cx: &mut Cx<'_>, page: &Arc<Page>, path: Option<&Path>) -> R
     };
     let path = output_path(cx, path, "trace", "json")?;
     let name = cx.config()?.browser.name();
-    // Ending the trace is final, so the file is opened first. Traces hold every request's URL.
-    let file = output::create_private(&path).with_context(|| format!("creating {}", path.display()))?;
+    let tmp = output::temp_sibling(&path);
+    let file = output::create_private(&tmp).with_context(|| format!("creating {}", path.display()))?;
     let traced = started.elapsed();
     let timeout = cx.timeout;
-    let (page, saved_to) = (Arc::clone(page), path.clone());
+    let (page, saved_to, tmp_path) = (Arc::clone(page), path.clone(), tmp.clone());
     // Its own task, so a client that hangs up still gets the trace saved and its stream closed.
     let written = to_completion(async move {
         let complete = {
@@ -281,11 +309,20 @@ async fn trace_stop(cx: &mut Cx<'_>, page: &Arc<Page>, path: Option<&Path>) -> R
                 })?
                 .context("the tab went away before the trace finished")?
                 .context("the trace came back without data")?;
-            crate::media::save_stream(&page.cdp, &session, &stream, file, &saved_to).await
+            crate::media::save_stream(&page.cdp, &session, &stream, file, &tmp_path).await
         }
         .await;
         page.devtools.lock().expect("devtools lock").trace = None;
-        saved
+        match saved {
+            Ok(written) => {
+                std::fs::rename(&tmp_path, &saved_to).with_context(|| format!("writing {}", saved_to.display()))?;
+                Ok(written)
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                Err(error)
+            }
+        }
     })
     .await?;
     cx.say(format!(
@@ -304,7 +341,7 @@ async fn begin_profile(page: &Arc<Page>) -> Result<()> {
     let session = page.session()?;
     {
         let mut state = page.devtools.lock().expect("devtools lock");
-        if state.profiling() {
+        if state.profiling(&session) {
             bail!("a CPU profile is already recording on this tab; `hba perf profile stop FILE` saves it");
         }
         state.profile = Some(Arc::clone(&session));
@@ -325,7 +362,7 @@ async fn begin_profile(page: &Arc<Page>) -> Result<()> {
             let covering = {
                 let mut state = page.devtools.lock().expect("devtools lock");
                 state.profile = None;
-                state.coverage.is_some()
+                state.coverage.as_ref().is_some_and(|c| c.session == session)
             };
             if !covering {
                 page.cdp.send("Profiler.disable", json!({}), s).await.ok();
@@ -341,12 +378,10 @@ async fn profile_stop(cx: &mut Cx<'_>, page: &Arc<Page>, path: Option<&Path>) ->
     struct Stopped {
         profile: Box<RawValue>,
     }
-    if !page.devtools.lock().expect("devtools lock").profiling() {
+    if page.devtools.lock().expect("devtools lock").profile.is_none() {
         bail!("no CPU profile is recording on this tab; `hba perf profile start` begins one");
     }
     let path = output_path(cx, path, "profile", "cpuprofile")?;
-    // Stopping the profile is final, so the file is opened first. Profiles hold script URLs.
-    let file = output::create_private(&path).with_context(|| format!("creating {}", path.display()))?;
     let (page, saved_to) = (Arc::clone(page), path.clone());
     // Its own task, so a client that hangs up still gets the profile saved and the Profiler off.
     let raw = to_completion(async move {
@@ -358,17 +393,13 @@ async fn profile_stop(cx: &mut Cx<'_>, page: &Arc<Page>, path: Option<&Path>) ->
             .take()
             .context("the CPU profile was stopped meanwhile")?;
         let stopped = page.cdp.call::<Stopped>("Profiler.stop", json!({}), Some(&session)).await;
-        let covering = page.devtools.lock().expect("devtools lock").coverage.is_some();
+        let covering =
+            page.devtools.lock().expect("devtools lock").coverage.as_ref().is_some_and(|c| c.session == session);
         if !covering {
             page.cdp.send("Profiler.disable", json!({}), Some(&session)).await.ok();
         }
         let raw = stopped?.profile;
-        let mut file = tokio::fs::File::from_std(file);
-        let written = async {
-            file.write_all(raw.get().as_bytes()).await?;
-            file.flush().await
-        };
-        written.await.with_context(|| format!("writing {}", saved_to.display()))?;
+        output::write_private(&saved_to, raw.get().as_bytes())?;
         anyhow::Ok(raw)
     })
     .await?;
@@ -510,29 +541,29 @@ impl Summary {
 async fn heap(cx: &mut Cx<'_>, page: &Page, path: Option<&Path>) -> Result<()> {
     let target = page.page_target().context("the tab has no page to snapshot")?;
     let path = output_path(cx, path, "heap", "heapsnapshot")?;
-    // A session of its own receives exactly the snapshot's chunks, all before the reply.
-    let attached: crate::page::Attached =
-        page.cdp.call("Target.attachToTarget", json!({"targetId": target, "flatten": true}), None).await?;
-    let session = attached.session_id;
-    let (sender, events) = mpsc::unbounded_channel();
-    page.cdp.route(&session, sender);
-    let detach = {
-        let (cdp, session) = (page.cdp.clone(), session.clone());
-        Undo::new(async move {
-            cdp.unroute(&session);
-            cdp.send("Target.detachFromTarget", json!({"sessionId": session}), None).await.ok();
-        })
-    };
-    let taken = snapshot(&page.cdp, &session, events, &path, cx.timeout).await;
-    detach.finish().await;
-    let (written, nodes) = taken?;
+    let cdp = page.cdp.clone();
+    let timeout = cx.timeout;
+    let saved_to = path.clone();
+    // Run attach + snapshot + detach to completion so cancellation during attach never leaks a session.
+    let (written, nodes) = to_completion(async move {
+        let attached: crate::page::Attached =
+            cdp.call("Target.attachToTarget", json!({"targetId": target, "flatten": true}), None).await?;
+        let session = attached.session_id;
+        let (sender, events) = mpsc::unbounded_channel();
+        cdp.route(&session, sender);
+        let taken = snapshot(&cdp, &session, events, &saved_to, timeout).await;
+        cdp.unroute(&session);
+        cdp.send("Target.detachFromTarget", json!({"sessionId": session}), None).await.ok();
+        taken
+    })
+    .await?;
     let nodes = nodes.map(|count| format!(", {count} nodes")).unwrap_or_default();
     cx.say(format!("saved {} ({}{nodes}); load it in DevTools' Memory panel", path.display(), output::bytes(written)));
     Ok(())
 }
 
-/// Takes a heap snapshot on `session`, streaming its chunks into `path`; returns the bytes
-/// written and the node count from the snapshot header.
+/// Takes a heap snapshot on `session`, streaming its chunks into a sibling temp file and
+/// renaming to `path` only on success; returns the bytes written and the header node count.
 async fn snapshot(
     cdp: &Cdp,
     session: &str,
@@ -540,26 +571,37 @@ async fn snapshot(
     path: &Path,
     timeout: Duration,
 ) -> Result<(u64, Option<u64>)> {
-    let file = output::create_private(path).with_context(|| format!("creating {}", path.display()))?;
+    let tmp = output::temp_sibling(path);
+    let file = output::create_private(&tmp).with_context(|| format!("creating {}", path.display()))?;
     let mut file = tokio::fs::File::from_std(file);
     let mut sink = Chunks { written: 0, nodes: None };
-    let take =
-        cdp.raw_within("HeapProfiler.takeHeapSnapshot", json!({"reportProgress": false}), Some(session), timeout);
-    tokio::pin!(take);
-    loop {
-        tokio::select! {
-            taken = &mut take => {
-                taken?;
-                break;
+    let outcome = async {
+        let take =
+            cdp.raw_within("HeapProfiler.takeHeapSnapshot", json!({"reportProgress": false}), Some(session), timeout);
+        tokio::pin!(take);
+        loop {
+            tokio::select! {
+                taken = &mut take => {
+                    taken?;
+                    break;
+                }
+                Some(event) = events.recv() => sink.write(&mut file, &event).await?,
             }
-            Some(event) = events.recv() => sink.write(&mut file, &event).await?,
         }
+        // Chunk events precede the reply on the socket, so the rest are already queued.
+        while let Ok(event) = events.try_recv() {
+            sink.write(&mut file, &event).await?;
+        }
+        file.flush().await?;
+        Ok::<_, anyhow::Error>(())
     }
-    // Chunk events precede the reply on the socket, so the rest are already queued.
-    while let Ok(event) = events.try_recv() {
-        sink.write(&mut file, &event).await?;
+    .await;
+    drop(file);
+    if let Err(error) = outcome {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
     }
-    file.flush().await?;
+    std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))?;
     Ok((sink.written, sink.nodes))
 }
 
@@ -641,7 +683,7 @@ mod tests {
         let refused = json!({"method": "Profiler.setSamplingInterval", "message": "Cannot change sampling interval when profiling."});
         steer(&cdp, "Test.fail", refused).await;
         begin_profile(&page).await.expect_err("the browser refuses the interval");
-        assert!(!page.devtools.lock().expect("devtools lock").profiling(), "a refused profile is forgotten");
+        assert!(!page.devtools.lock().expect("devtools lock").profiling("page"), "a refused profile is forgotten");
         assert_eq!(sessions_of(&received, "Profiler.enable"), ["page"]);
         assert_eq!(sessions_of(&received, "Profiler.disable"), ["page"], "the Profiler stayed on");
     }

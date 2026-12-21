@@ -19,7 +19,7 @@
 
   The daemon exits after `idle_minutes` (in approval mode not while it holds a connection or a
   request awaiting Allow), on `hba daemon stop`, or when a client of a different build or
-  environment (`HBA_*`, `XDG_CONFIG_HOME`, `HOME`) connects; clients queued behind it are told to
+  environment (`HBA_*`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `HOME`) connects; clients queued behind it are told to
   retry. `daemon status` and `daemon stop` are answered by any daemon of the same build, whatever
   its environment, and never start one. On the way out the daemon stops accepting connections and
   finishes the commands in flight; in approval mode it also waits up to a minute for the answer to
@@ -27,9 +27,10 @@
 
 ## Connecting
 
-The browser is Helium, Chrome or Brave (`browser` in the configuration); its process is the one
-of that name (`helium`, `chrome`, `brave`) named in the `SingletonLock` link that Chromium keeps in
-the user data directory while it runs. How it serves DevTools follows from its command line:
+The browser is Helium, Chrome, Chromium, Brave, Edge, Vivaldi, Opera or `auto` (`browser` in the
+configuration); its process is the one of that name (or `process` / `HBA_PROCESS`) named in the
+`SingletonLock` link that Chromium keeps in the user data directory while it runs. How it serves
+DevTools follows from its command line:
 
 - **`--remote-debugging-port=N`.** The port is `N`, and the WebSocket URL comes from
   `/json/version`. For port 0 the browser writes the chosen port and URL path to
@@ -89,22 +90,32 @@ Workers and other children are released immediately.
 
 A session is a name (from `-s`, `HBA_SESSION`, or the project directory) with a list of tabs and a
 current tab, persisted in `$XDG_RUNTIME_DIR/hba/state.json`. A tab is in at most one session.
-Tabs a session opened are its own: `hba close` closes them. Other tabs are the user's: a session
-touches one only after `hba tab use`, which marks it adopted. `hba close` and `hba tab release`
-detach an adopted tab without closing it; `hba tab close` closes it. Tab numbers (`t5`) are stable
-for the browser's lifetime and start over when it restarts, which ends every session's ownership.
+Tabs a session opened are its own: `hba close` closes them, `hba close --keep` leaves them open
+for the user. Other tabs are the user's: a session touches one only after `hba tab use`, which
+marks it adopted. `hba close` and `hba tab release` detach an adopted tab without closing it;
+`hba tab close` closes it. A session with no command for `idle_minutes` is ended like
+`hba close --keep`, so an agent that stops without closing leaves its tabs to the user, not to the
+session. Tab numbers (`t5`) are stable for the browser's lifetime and start over when it restarts,
+which ends every session's ownership.
 
 Agent tabs, popups included, go into one tab group per window titled `hba`; adopted tabs stay
 where the user keeps them, a tab already in a group is left in it, and popup windows have no
-groups. The protocol has no tab-group command, so `hba` ships an extension named `hba`
-(`assets/extension`, a fixed id through its manifest `key`) and evaluates `group(...)` in its
-service worker, which maps page targets to tabs with `chrome.debugger.getTargets` (no attach, no
-infobar). A profile has the helper when its worker runs in the tab's browser context; a stopped one
-is started with `ServiceWorker.startWorker` through the new tab's session when the profile's
-preferences record the helper. The `Extensions` domain installs into the browser's last-used
-profile (live, which `Local State` on disk trails), so `hba` loads the helper only when the tab's
-profile is that one, and other profiles need it loaded by hand. A profile found without it is looked
-at again once its preferences change. Grouping failures are a `note:` line, never a failed command.
+groups. A tab leaves the group when its session gives it up (closes it, releases it, or ends), and
+so do tabs in the same group that no session holds, such as ones the user opened from an agent
+tab; the browser deletes a group once its last tab leaves, so the group exists exactly while agents
+work. A browser restart ends every session's ownership but may restore an `hba` group, so the first
+grouping in a profile on each connection first takes every tab no session holds out of `hba`
+groups. The protocol has no tab-group
+command, so `hba` ships an extension named `hba` (`assets/extension`, a fixed id through its
+manifest `key`) and evaluates `src/extensions/groups.js` in its service worker with every call,
+so a worker started from an older hba's files runs current code. That code maps page targets to
+tabs with `chrome.debugger.getTargets` (no attach, no infobar). A profile has the helper when its
+worker runs in the tab's browser context; a stopped one is started with
+`ServiceWorker.startWorker` through a session tab when the profile's preferences record the
+helper. The `Extensions` domain installs into the browser's last-used profile (live, which
+`Local State` on disk trails), so `hba` loads the helper only when the tab's profile is that one,
+and other profiles need it loaded by hand. A profile found without it is looked at again once its
+preferences change. Grouping failures are a `note:` line, never a failed command.
 
 ## The page engine
 
@@ -117,7 +128,9 @@ page (event names) are randomized per daemon.
 - **Snapshots.** Playwright's AI-mode accessibility tree with refs. Frames are snapshotted
   separately and stitched; refs in a frame carry its number (`f1e3`). The YAML renderer is a port
   of Playwright's (byte-identical in `--raw` mode); the default output drops nameless wrappers and
-  redundant attributes. `-d` diffs against the tab's previous snapshot.
+  redundant attributes. `-i -c` drops headings and broad landmarks for tighter token budgets; `-d`
+  diffs against the tab's previous snapshot. `hba read` extracts main readable content in `hba`'s
+  isolated world.
 - **Refs.** A ref belongs to the document it was taken in. After a navigation, an old ref fails
   with "run `hba snap`" instead of resolving to a different element.
 - **Selectors.** Anything Playwright's selector engines accept: CSS, `text=`, `role=`,
@@ -138,10 +151,11 @@ click point; a covering element is named in the error. Then:
   later, but at once when another event follows. Scrolling uses the wheel when the window is on
   screen, the page is painting and the pointer is over the scroller, and scrolls directly
   otherwise.
-- **Settling.** After an action, `hba` waits until the DOM has been quiet for 100 ms and no
-  document, fetch or XHR request started by the action is in flight (at most 1.5 s), and follows
-  a navigation the action started. A link that opens another tab is not followed, and a
-  navigation that ends without committing (a download, a 204 response) ends the wait.
+- **Settling.** After an action, `hba` waits until the DOM has been quiet for `settle_ms`
+  (default 100 ms; `--no-settle` or `settle_ms = 0` skips it) and no document, fetch or XHR
+  request started by the action is in flight (at most 1.5 s), and follows a navigation the action
+  started. A link that opens another tab is not followed, and a navigation that ends without
+  committing (a download, a 204 response) ends the wait.
 - **Report.** The action's output lists what changed: the new URL, popups that joined the session,
   a dialog that opened, accepted alerts, console errors, failed requests and downloads.
 
@@ -170,10 +184,14 @@ What a page could notice is kept to what a person's browser does anyway.
   0 sets it, which `hba doctor` reports). In approval mode Chrome shows its automation bar while
   `hba` is connected; the user turned that mode on and sees it.
 - Emulation and interception apply to the tab's protocol sessions and vanish when `hba` detaches;
-  `Fetch` is enabled only while block or mock rules exist. Permission overrides (`perms grant`,
-  `emulate --geo`) apply to the whole profile and shadow its own settings. Once no tab `hba` holds
-  in that profile keeps a grant, `hba` clears them (`Browser.resetPermissions`), so the profile's
-  settings apply again; `perms reset` clears them at once.
+  `Fetch` is enabled only while block/mock rules or domain policies (`allowed_domains` /
+  `blocked_domains`) exist. `deny_commands` refuses listed commands before dispatch (including
+  inside `hba run`). `--boundaries` / `content_boundaries` wraps untrusted page-derived output in
+  random-nonce boundary markers. `fill --env VAR` / `type --env VAR` resolves secrets inside the
+  short-lived client process before sending to the daemon. Permission overrides (`perms grant`,
+  `emulate --geo`) apply to the whole profile and shadow its own settings. When a tab closes or
+  releases its grants, `hba` clears the profile's overrides (`Browser.resetPermissions`) and
+  re-applies only the grants other attached tabs still hold; `perms reset` clears them at once.
 - Screenshots never change the page's DOM: the requested part is cut out of a capture of the
   whole view, and `-a` labels are drawn onto the image, in `hba`'s isolated world. After a capture
   that resized the view, a style sheet is adopted and dropped within one task so the page lays out
@@ -238,11 +256,11 @@ websites, moving the pointer like a person. The daemon uses one thread and about
 | Module | Role |
 | --- | --- |
 | `main`, `cli`, `client`, `ipc`, `commands`, `output` | Entry point, arguments, client process, socket protocol, dispatch, output formatting and private files |
-| `daemon`, `session`, `config`, `trace`, `undo` | Daemon, sessions and tab ownership, configuration, timing log, cleanup that survives cancelled commands |
+| `daemon`, `session`, `config`, `policy`, `trace`, `undo` | Daemon, sessions and tab ownership, configuration, opt-in guardrails, timing log, cleanup that survives cancelled commands |
 | `endpoint`, `cdp`, `browser`, `profiles`, `niri` | Endpoint discovery and verification, protocol transport, targets and contexts, profiles, window focus |
 | `page`, `injected`, `snapshot` | Attached tab, isolated worlds and the Playwright engine, snapshots |
 | `actions`, `input`, `keyboard`, `transfer` | Actionability, trusted input, keys, uploads and drag and drop |
 | `inspect`, `nav`, `tabs`, `script`, `system` | Read commands, navigation, tabs and windows, escape hatches, browser and daemon commands |
 | `console`, `network`, `routes`, `download`, `devtools` | Event buffers, interception and the DevTools commands |
 | `media`, `emulate`, `storage`, `clip` | Screenshots and PDF, emulation, cookies and storage, clipboard |
-| `extensions` | Extension catalog, debugger sessions and the extension manager |
+| `extensions` | Extension catalog, debugger sessions, extension manager and tab-group helper (`groups`) |

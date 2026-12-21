@@ -160,6 +160,11 @@ impl Log {
         self.problems.clear();
     }
 
+    /// Number of requests currently in the log.
+    pub fn len(&self) -> usize {
+        self.requests.len()
+    }
+
     /// Requests, oldest first.
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Request> {
         self.requests.iter()
@@ -178,6 +183,16 @@ impl Log {
     fn get_mut(&mut self, id: u64) -> Option<&mut Request> {
         let index = self.index(id)?;
         self.requests.get_mut(index)
+    }
+
+    pub fn mark_redirect(&mut self, network_id: &str) {
+        // Internal/cached/SW redirect hops may omit `*ExtraInfo`; advance indices to the new hop
+        // so later wire headers bind to it instead of overwriting an earlier hop.
+        if let Some(chain) = self.chains.get_mut(network_id) {
+            let next = chain.hops.len();
+            chain.request_infos = chain.request_infos.max(next);
+            chain.response_infos = chain.response_infos.max(next);
+        }
     }
 
     /// The latest hop of request `network_id`.
@@ -486,12 +501,13 @@ fn will_be_sent(page: &Page, event: &Event) {
         page.on_document_redirect(frame, &sent.request.url);
     }
     let mut log = page.network.lock().expect("network lock");
-    if let Some(redirect) = sent.redirect_response
-        && let Some(previous) = log.entry(&sent.request_id)
-    {
-        previous.record(redirect);
-        previous.done = true;
-        previous.ended = Some(sent.timestamp);
+    if let Some(redirect) = sent.redirect_response {
+        if let Some(previous) = log.entry(&sent.request_id) {
+            previous.record(redirect);
+            previous.done = true;
+            previous.ended = Some(sent.timestamp);
+        }
+        log.mark_redirect(&sent.request_id);
     }
     log.next_id += 1;
     let request = Request {
@@ -543,7 +559,7 @@ fn loading_finished(page: &Page, event: &Event) {
     };
     request.done = true;
     request.ended = Some(finished.timestamp);
-    request.size = Some(finished.encoded_data_length as u64);
+    request.size = (finished.encoded_data_length >= 0.0).then_some(finished.encoded_data_length as u64);
     if request.status.is_some_and(|status| status >= 400) && breaks_page(&request.kind) {
         let id = request.id;
         log.problem(id);

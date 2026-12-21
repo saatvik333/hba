@@ -151,7 +151,7 @@ pub async fn list(cx: &mut Cx<'_>, args: TabsArgs) -> Result<()> {
             browser
                 .profile_of_context(&context)
                 .and_then(|dir| profiles.as_ref().and_then(|p| p.by_dir(&dir)).map(|p| p.name.clone()))
-                .unwrap_or_else(|| format!("profile {}", &context[..context.len().min(6)])),
+                .unwrap_or_else(|| format!("profile {}", context.chars().take(6).collect::<String>())),
         );
         row.window = window;
         rows.push(row);
@@ -210,15 +210,21 @@ pub async fn tab(cx: &mut Cx<'_>, op: TabOp) -> Result<()> {
     let browser = cx.browser().await?;
     match op {
         TabOp::New { url, front } => {
+            let normalized = url.map(|url| crate::nav::normalize_url(&url, &cx.cwd));
+            if let Some(url) = &normalized {
+                cx.config()?.domain_policy.check_url(url)?;
+            }
             let page = cx.new_tab(front).await?;
-            if let Some(url) = url {
-                let url = crate::nav::normalize_url(&url, &cx.cwd);
+            if let Some(url) = normalized {
                 page.goto(&url, LoadState::Dom, cx.timeout).await?;
             }
             show_tab(cx, &browser, &page.tab, page.page_target()).await
         }
         TabOp::Use { id } => {
             let tab = cx.resolve_any_tab(&browser, &id).await?;
+            if let Some(info) = browser.tab_info(&tab).await? {
+                cx.config()?.domain_policy.check_url(&info.url)?;
+            }
             // Checked and claimed under one lock, so two sessions cannot both take the tab.
             let claimed = {
                 let mut store = cx.hub.store.lock().expect("store lock");
@@ -261,6 +267,7 @@ pub async fn tab(cx: &mut Cx<'_>, op: TabOp) -> Result<()> {
         TabOp::Close { id } => {
             let tab = session_tab(cx, &browser, id.as_deref()).await?;
             let label = cx.tab_number(&tab);
+            ungroup(cx, &browser, &tab).await;
             browser.close_target(&tab).await?;
             cx.update_session(|session| session.remove(&tab))?;
             cx.say(format!("closed {label}"));
@@ -269,6 +276,7 @@ pub async fn tab(cx: &mut Cx<'_>, op: TabOp) -> Result<()> {
         TabOp::Release { id } => {
             let tab = session_tab(cx, &browser, id.as_deref()).await?;
             let label = cx.tab_number(&tab);
+            ungroup(cx, &browser, &tab).await;
             browser.detach(&tab).await;
             cx.update_session(|session| session.remove(&tab))?;
             cx.say(format!("released {label}; it stays open"));
@@ -295,6 +303,20 @@ async fn session_tab(cx: &Cx<'_>, browser: &Browser, id: Option<&str>) -> Result
             Ok(tab)
         }
         None => cx.current_tab(browser).await,
+    }
+}
+
+/// Takes a session tab the session gives up out of the `hba` group. Adopted tabs were never
+/// put in it. Grouping only shows where agents work, so a failure is a note.
+async fn ungroup(cx: &mut Cx<'_>, browser: &Arc<Browser>, tab: &str) {
+    let adopted = cx.session_data().tabs.iter().any(|t| t.id == tab && t.adopted);
+    if adopted {
+        return;
+    }
+    if let Err(error) = crate::extensions::groups::release(browser, &[tab.to_owned()], &cx.hub.store, &[]).await
+        && !cx.json
+    {
+        cx.say(format!("note: tabs are not ungrouped: {error:#}"));
     }
 }
 
@@ -390,13 +412,7 @@ pub async fn profiles(cx: &mut Cx<'_>) -> Result<()> {
 
 /// The browser if it is running; never launches it (for status and cleanup).
 async fn running_browser(cx: &Cx<'_>) -> Result<Option<Arc<Browser>>> {
-    if let Some(browser) = cx.hub.connected().await {
-        return Ok(Some(browser));
-    }
-    match crate::endpoint::discover(&*cx.config()?) {
-        Ok(_) => cx.browser().await.map(Some),
-        Err(_) => Ok(None),
-    }
+    cx.running_browser().await
 }
 
 pub async fn status(cx: &mut Cx<'_>) -> Result<()> {
@@ -455,37 +471,98 @@ pub async fn close(cx: &mut Cx<'_>, args: CloseArgs) -> Result<()> {
     } else {
         vec![cx.session.clone()]
     };
-    let tabs: Vec<(String, crate::session::Tab)> = {
+    let _other_guards =
+        if args.all { cx.hub.lock_sessions(&names, &cx.session, cx.timeout).await? } else { Vec::new() };
+    let any = {
         let store = cx.hub.store.lock().expect("store lock");
+        names.iter().any(|name| store.sessions.get(name).is_some_and(|session| !session.tabs.is_empty()))
+    };
+    if !any {
+        if cx.json {
+            cx.say(serde_json::to_string(&json!({"closed": 0, "released": 0, "kept": args.keep, "note": null}))?);
+        } else {
+            cx.say("nothing to close");
+        }
+        return Ok(());
+    }
+    let Some(browser) = running_browser(cx).await? else {
+        bail!("{} is not running; session state kept for a later `hba close`", cx.config()?.browser.name());
+    };
+    let ended = end_sessions(&cx.hub.store, &browser, &names, args.keep).await?;
+    if cx.json {
+        cx.say(serde_json::to_string(
+            &json!({"closed": ended.closed, "released": ended.released, "kept": args.keep, "note": ended.note}),
+        )?);
+        return Ok(());
+    }
+    if let Some(note) = ended.note {
+        cx.say(format!("note: {note}"));
+    }
+    if args.keep {
+        cx.say(format!("released {}; they stay open", crate::output::count(ended.released, "tab")));
+    } else {
+        cx.say(format!("closed {}, released {}", crate::output::count(ended.closed, "tab"), ended.released));
+    }
+    Ok(())
+}
+
+/// What ending sessions did.
+pub struct Ended {
+    pub closed: usize,
+    pub released: usize,
+    /// Why the tabs stay in the `hba` group, when they do.
+    pub note: Option<String>,
+}
+
+/// Ends sessions `names`: closes their own tabs (with `keep`, leaves them open for the user) and
+/// releases adopted ones. Either way the tabs leave the `hba` group first, so no group outlives
+/// the work.
+pub async fn end_sessions(
+    store: &std::sync::Mutex<Store>,
+    browser: &Arc<Browser>,
+    names: &[String],
+    keep: bool,
+) -> Result<Ended> {
+    let tabs: Vec<(String, crate::session::Tab)> = {
+        let store = store.lock().expect("store lock");
         names
             .iter()
             .filter_map(|name| store.sessions.get(name).map(|s| (name, s)))
             .flat_map(|(name, session)| session.tabs.iter().map(move |tab| (name.clone(), tab.clone())))
             .collect()
     };
-    if tabs.is_empty() {
-        cx.say("nothing to close");
-        return Ok(());
-    }
-    let Some(browser) = running_browser(cx).await? else {
-        bail!("{} is not running; session state kept for a later `hba close`", cx.config()?.browser.name());
-    };
     let live: Vec<String> = browser.tabs().await?.into_iter().map(|info| info.target_id).collect();
-    let (mut closed, mut released) = (0, 0);
+    let own: Vec<String> =
+        tabs.iter().filter(|(_, tab)| !tab.adopted && live.contains(&tab.id)).map(|(_, tab)| tab.id.clone()).collect();
+    let note = crate::extensions::groups::release(browser, &own, store, names)
+        .await
+        .err()
+        .map(|error| format!("tabs are not ungrouped: {error:#}"));
+    let mut ended = Ended { closed: 0, released: 0, note };
+    let mut failure: Option<anyhow::Error> = None;
     for (name, tab) in &tabs {
-        if tab.adopted {
+        let is_live = live.contains(&tab.id);
+        if (tab.adopted || keep) && is_live {
             browser.detach(&tab.id).await;
-            released += 1;
-        } else if live.contains(&tab.id) {
-            browser.close_target(&tab.id).await?;
-            closed += 1;
+            ended.released += 1;
+        } else if !tab.adopted && !keep && is_live {
+            match browser.close_target(&tab.id).await {
+                Ok(()) => ended.closed += 1,
+                Err(error) if format!("{error:#}").contains("No target with given id") => {}
+                Err(error) => {
+                    failure.get_or_insert(error);
+                    continue;
+                }
+            }
         }
-        let mut store = cx.hub.store.lock().expect("store lock");
+        let mut store = store.lock().expect("store lock");
         store.session(name).remove(&tab.id);
-        store.save()?;
     }
-    cx.say(format!("closed {}, released {released}", crate::output::count(closed, "tab")));
-    Ok(())
+    store.lock().expect("store lock").save()?;
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    Ok(ended)
 }
 
 #[cfg(test)]

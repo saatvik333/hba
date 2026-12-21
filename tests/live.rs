@@ -23,7 +23,7 @@ impl Rig {
     fn start() -> Self {
         let root = env::temp_dir().join(format!("hba-live-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        for dir in ["profile/Default", "runtime", "config", "downloads"] {
+        for dir in ["profile/Default", "runtime", "config", "data", "downloads"] {
             fs::create_dir_all(root.join(dir)).expect("create test directories");
         }
         // Downloads stay inside the rig instead of the user's download folder.
@@ -94,12 +94,19 @@ impl Rig {
             .env("HBA_USER_DATA_DIR", self.root.join("profile"))
             .env("XDG_RUNTIME_DIR", self.root.join("runtime"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
+            .env("XDG_DATA_HOME", self.root.join("data"))
             // If the rig's browser is gone, hba must fail instead of starting the user's browser.
             .env("HBA_LAUNCHER", self.root.join("launcher-must-not-run"))
             // The daemon log carries the commands' progress, which tests wait for.
             .env("HBA_TRACE", "1")
             .env_remove("HBA_CONFIG")
+            .env_remove("HBA_PROCESS")
             .env_remove("HBA_HUMANIZE")
+            .env_remove("HBA_SETTLE_MS")
+            .env_remove("HBA_ALLOWED_DOMAINS")
+            .env_remove("HBA_BLOCKED_DOMAINS")
+            .env_remove("HBA_DENY_COMMANDS")
+            .env_remove("HBA_CONTENT_BOUNDARIES")
             .env_remove("HBA_SESSION")
             .env_remove("HBA_PROFILE")
             .env_remove("HBA_CDP")
@@ -279,6 +286,81 @@ fn live() {
     navigations_that_never_commit_return_at_once(&rig);
     console_capture_stays_off_on_websites(&rig);
     history_restores_pages_without_repeating_their_console(&rig);
+    ended_sessions_leave_no_tab_group(&rig);
+    read_compact_diff_and_guardrails(&rig);
+}
+
+/// Agent tabs sit in the `hba` group while their session holds them. A tab the session gives up
+/// leaves it, and so does a tab no session holds that the browser put in it (as it does with one
+/// the user opens from an agent tab), so the group is gone once the session ends.
+fn ended_sessions_leave_no_tab_group(rig: &Rig) {
+    let s = "group";
+    let helper = "nocpjggjieaipppbhonnamkffkappnmn";
+    let groups = || {
+        let code = "JSON.stringify(await Promise.all((await chrome.tabGroups.query({})).map(async (g) => \
+                    [g.title, (await chrome.tabs.query({groupId: g.id})).length])))";
+        rig.ok(s, &["ext", "eval", helper, code]).trim().to_owned()
+    };
+    rig.ok(s, &["open", &rig.url("index.html")]);
+    rig.ok(s, &["tab", "new", &rig.url("page2.html")]);
+    let orphan = format!(
+        "const [group] = await chrome.tabGroups.query({{title: 'hba'}}); \
+         const tab = await chrome.tabs.create({{url: '{}', active: false}}); \
+         await chrome.tabs.group({{groupId: group.id, tabIds: [tab.id]}})",
+        rig.url("index.html#orphan")
+    );
+    rig.ok(s, &["ext", "eval", helper, &orphan]);
+    assert_eq!(groups(), r#"[["hba",3]]"#);
+    rig.ok(s, &["tab", "close"]);
+    assert_eq!(groups(), r#"[["hba",1]]"#, "the session's other tab stays; the one it never held leaves");
+    let kept = rig.ok(s, &["close", "--keep"]);
+    assert!(kept.contains("released 1 tab; they stay open"), "{kept}");
+    assert_eq!(groups(), "[]");
+    let left = rig.ok(s, &["tabs", "--all"]);
+    assert!(left.contains("index.html#orphan") && !left.contains("page2.html"), "{left}");
+    // A group whose tabs no session holds, as a browser restart restores one: the next
+    // connection's first grouping clears it.
+    let leftover = format!(
+        "const tab = await chrome.tabs.create({{url: '{}', active: false}}); \
+         const group = await chrome.tabs.group({{tabIds: [tab.id]}}); \
+         await chrome.tabGroups.update(group, {{title: 'hba'}})",
+        rig.url("index.html#leftover")
+    );
+    rig.ok(s, &["ext", "eval", helper, &leftover]);
+    assert_eq!(groups(), r#"[["hba",1]]"#);
+    // `daemon stop` answers before the daemon goes; the next command must reach a new one.
+    rig.ok(s, &["daemon", "stop"]);
+    until(rig, s, &["daemon", "status"], "no daemon running");
+    rig.ok(s, &["open", &rig.url("page2.html")]);
+    assert_eq!(groups(), r#"[["hba",1]]"#, "only the new session tab is grouped");
+    let tabs: Vec<serde_json::Value> =
+        serde_json::from_str(&rig.ok(s, &["--json", "tabs", "--all"])).expect("parse tabs json");
+    let leftover_tab = tabs
+        .iter()
+        .find(|row| row["url"].as_str().is_some_and(|u| u.contains("#leftover")))
+        .expect("leftover tab open");
+    assert!(leftover_tab.get("grouped").is_none(), "{leftover_tab}");
+    // Verify stopping the helper worker before closing still cleans up the group,
+    // and two concurrent sessions share the `hba` group until the last leaves.
+    rig.ok(s, &["ext", "sw", helper, "stop"]);
+    rig.ok("group2", &["open", &rig.url("index.html")]);
+    assert_eq!(groups(), r#"[["hba",2]]"#);
+    let released = rig.ok(s, &["tab", "release"]);
+    assert!(released.contains("released"), "{released}");
+    assert_eq!(groups(), r#"[["hba",1]]"#);
+    rig.ok("group2", &["close"]);
+    assert_eq!(groups(), "[]");
+    // Clean up tabs created directly via the extension helper.
+    rig.ok(
+        s,
+        &[
+            "ext",
+            "eval",
+            helper,
+            "for (const t of await chrome.tabs.query({})) if (t.url.includes('#orphan') || t.url.includes('#leftover')) await chrome.tabs.remove(t.id);",
+        ],
+    );
+    rig.ok(s, &["close"]);
 }
 
 /// Runs hba with `args` until its output contains `needle` (at most 10 s) and returns it.
@@ -486,6 +568,7 @@ fn adopted_tabs_are_released_not_closed(rig: &Rig) {
     assert!(rig.ok(s, &["-T", &user_tab, "get", "url"]).contains("index.html"));
     // The handover is saved to disk, so a new daemon still knows the tab is the session's.
     rig.ok(s, &["daemon", "stop"]);
+    until(rig, s, &["daemon", "status"], "no daemon running");
     assert!(rig.ok(s, &["-T", &user_tab, "get", "url"]).contains("index.html"));
     // A release queues behind the session's running command, then takes the tab away.
     let released = thread::scope(|scope| {
@@ -693,11 +776,12 @@ fn permission_overrides_go_with_the_last_tab(rig: &Rig) {
     assert_eq!(state("perms-a", "geolocation"), "granted");
     rig.ok("perms-b", &["open", &rig.url("page2.html")]);
     rig.ok("perms-b", &["perms", "grant", "notifications"]);
-    // Overrides apply to the whole profile, so they stay while a tab hba holds keeps one.
+    // Closing `perms-a` resets its grants without disturbing grants still held by `perms-b`.
     rig.ok("perms-a", &["close"]);
     let probe = "perms-after";
     rig.ok(probe, &["open", &own]);
-    assert_eq!(state(probe, "geolocation"), "granted");
+    assert_eq!(state(probe, "geolocation"), geolocation);
+    assert_eq!(state(probe, "notifications"), "granted");
     // With the last one gone the profile's own settings apply again, not "ask" overrides.
     rig.ok("perms-b", &["close"]);
     rig.ok(probe, &["open", "-n", &own]);
@@ -1128,4 +1212,96 @@ fn humanized_input_selects_fills_and_runs_in_frames(rig: &Rig) {
     ]);
     assert_eq!(typed.trim(), "typed");
     human(&["close"]);
+}
+
+fn read_compact_diff_and_guardrails(rig: &Rig) {
+    let s = "features";
+    // Readability extraction + compact interactive snapshot + --boundaries.
+    rig.ok(s, &["open", &rig.url("index.html")]);
+    let readable = rig.ok(s, &["read"]);
+    assert!(readable.contains("Fixture home"), "{readable}");
+    let bounded = rig.ok(s, &["--boundaries", "read"]);
+    assert!(
+        bounded.contains("<<<HBA_UNTRUSTED_CONTENT_") && bounded.contains("<<<END_HBA_UNTRUSTED_CONTENT_"),
+        "{bounded}"
+    );
+    let full_i = rig.ok(s, &["snap", "-i"]);
+    let compact_i = rig.ok(s, &["snap", "-i", "-c"]);
+    assert!(compact_i.len() <= full_i.len(), "compact should not be larger:\n{compact_i}\nvs\n{full_i}");
+    // --no-settle and background screenshot latency + visual diff.
+    let started = Instant::now();
+    rig.ok(s, &["--no-settle", "click", "text=Second page"]);
+    let click_ms = started.elapsed().as_millis();
+    assert!(rig.ok(s, &["get", "url"]).contains("page2.html"));
+    eprintln!("live timing: click --no-settle took {click_ms} ms");
+    let shot_a = rig.root.join("shot-a.png");
+    let shot_b = rig.root.join("shot-b.png");
+    let shot_start = Instant::now();
+    rig.ok(s, &["shot", shot_a.to_str().expect("utf-8")]);
+    let shot_ms = shot_start.elapsed().as_millis();
+    eprintln!("live timing: background shot took {shot_ms} ms");
+    assert!(shot_ms < 2500, "background shot took too long: {shot_ms} ms");
+    let same =
+        rig.ok(s, &["--json", "shot", "--diff", shot_a.to_str().expect("utf-8"), shot_b.to_str().expect("utf-8")]);
+    let same_json: serde_json::Value = serde_json::from_str(&same).expect("diff json");
+    assert_eq!(same_json["identical"], true, "{same}");
+    // Visual change registers as non-zero diff.
+    rig.ok(s, &["js", "document.body.style.background = '#ff0000'"]);
+    let diffed =
+        rig.ok(s, &["--json", "shot", "--diff", shot_a.to_str().expect("utf-8"), shot_b.to_str().expect("utf-8")]);
+    let diff_json: serde_json::Value = serde_json::from_str(&diffed).expect("diff json");
+    assert_eq!(diff_json["identical"], false, "{diffed}");
+    assert!(diff_json["changed"].as_u64().unwrap_or(0) > 0, "{diffed}");
+    // fill --env resolves secret client-side.
+    rig.ok(s, &["open", &rig.url("index.html")]);
+    let out = Command::new(env!("CARGO_BIN_EXE_hba"))
+        .args(["-s", s, "fill", "internal:label=\"User\"", "--env", "HBA_LIVE_SECRET"])
+        .env("HBA_LIVE_SECRET", "top-secret-42")
+        .env("HBA_USER_DATA_DIR", rig.root.join("profile"))
+        .env("XDG_RUNTIME_DIR", rig.root.join("runtime"))
+        .env("XDG_CONFIG_HOME", rig.root.join("config"))
+        .env("XDG_DATA_HOME", rig.root.join("data"))
+        .env("HBA_LAUNCHER", rig.root.join("launcher-must-not-run"))
+        .env("HBA_TRACE", "1")
+        .stdin(Stdio::null())
+        .output()
+        .expect("fill --env");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(rig.ok(s, &["get", "value", "internal:label=\"User\""]).trim(), "top-secret-42");
+    // Chained dialogs (confirm -> prompt).
+    rig.ok(s, &["js", "setTimeout(() => { if (confirm('step1')) window.__ans = prompt('step2'); }, 50); 'armed'"]);
+    until(rig, s, &["dialog"], "confirm");
+    rig.ok(s, &["dialog", "accept"]);
+    until(rig, s, &["dialog"], "prompt");
+    rig.ok(s, &["dialog", "accept", "hello"]);
+    assert_eq!(rig.ok(s, &["js", "window.__ans"]).trim(), "hello");
+    // Profile permission isolation across two tabs.
+    let s2 = "perms2";
+    rig.ok(s2, &["open", &rig.url("index.html")]);
+    rig.ok(s, &["perms", "grant", "geolocation"]);
+    rig.ok(s2, &["perms", "grant", "geolocation"]);
+    rig.ok(s, &["close"]);
+    let query = rig.ok(s2, &["js", "await navigator.permissions.query({name:'geolocation'}).then(r => r.state)"]);
+    assert_eq!(query.trim(), "granted", "closing one tab must not clear another tab's grant");
+    rig.ok(s2, &["close"]);
+    // Upload with relative `..` path.
+    let upload_file = rig.root.join("downloads/note.txt");
+    fs::write(&upload_file, "hello upload").expect("write upload fixture");
+    let subdir = rig.root.join("profile");
+    let su = "upload-rel";
+    rig.ok(su, &["open", &rig.url("media-upload.html")]);
+    let up = Command::new(env!("CARGO_BIN_EXE_hba"))
+        .args(["-s", su, "upload", "#file", "../downloads/note.txt"])
+        .current_dir(&subdir)
+        .env("HBA_USER_DATA_DIR", rig.root.join("profile"))
+        .env("XDG_RUNTIME_DIR", rig.root.join("runtime"))
+        .env("XDG_CONFIG_HOME", rig.root.join("config"))
+        .env("XDG_DATA_HOME", rig.root.join("data"))
+        .env("HBA_LAUNCHER", rig.root.join("launcher-must-not-run"))
+        .env("HBA_TRACE", "1")
+        .stdin(Stdio::null())
+        .output()
+        .expect("upload relative");
+    assert!(up.status.success(), "{}{}", String::from_utf8_lossy(&up.stdout), String::from_utf8_lossy(&up.stderr));
+    rig.ok(su, &["close"]);
 }

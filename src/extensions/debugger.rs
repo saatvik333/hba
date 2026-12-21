@@ -78,10 +78,21 @@ fn select(targets: &[TargetInfo], id: &str, context: Option<&str>) -> Vec<Target
 #[derive(Debug)]
 struct Attached {
     session: Arc<str>,
+    context: Option<String>,
     extension: String,
     kind: Kind,
     /// `Runtime` and `Log` are enabled for log capture.
     logging: bool,
+}
+
+type LogKey = (Option<String>, String);
+
+fn log_key(context: Option<&str>, id: &str) -> LogKey {
+    (context.map(str::to_owned), id.to_owned())
+}
+
+fn context_matches(attached: Option<&str>, scope: Option<&str>) -> bool {
+    scope.is_none_or(|scope| attached.is_none_or(|own| own == scope))
 }
 
 #[derive(Debug)]
@@ -95,8 +106,8 @@ struct Feed {
 pub struct State {
     /// By target id.
     sessions: HashMap<String, Attached>,
-    /// Console of each extension (by id) whose capture `hba ext logs` started.
-    logs: HashMap<String, Log>,
+    /// Console of each extension (by `(browser_context_id, id)`) whose capture `hba ext logs` started.
+    logs: HashMap<LogKey, Log>,
     /// Delivers the sessions' events to the recording task, started with the first session.
     feed: Option<Feed>,
     /// Serializes attaching, so concurrent commands do not attach to one target twice.
@@ -113,7 +124,8 @@ impl State {
             let target = target.clone();
             return self.sessions.remove(&target).map(|attached| attached.session);
         }
-        if let Some(log) = self.logs.get_mut(&attached.extension) {
+        let key = log_key(attached.context.as_deref(), &attached.extension);
+        if let Some(log) = self.logs.get_mut(&key) {
             record(log, attached.kind, event);
         }
         None
@@ -126,11 +138,13 @@ impl State {
     /// Whether capture starts the extension's stopped service worker: when no capture session
     /// logs it. Decided by the sessions, not by whether capture ran before: a capture that failed
     /// or was cancelled half way left none, and the worker starts only on demand.
-    fn wakes_worker(&self, ext: &Extension) -> bool {
-        let logged = self
-            .sessions
-            .values()
-            .any(|attached| attached.extension == ext.id && attached.kind == Kind::Worker && attached.logging);
+    fn wakes_worker(&self, ext: &Extension, context: Option<&str>) -> bool {
+        let logged = self.sessions.values().any(|attached| {
+            attached.extension == ext.id
+                && context_matches(attached.context.as_deref(), context)
+                && attached.kind == Kind::Worker
+                && attached.logging
+        });
         !logged && ext.enabled && ext.manifest.background == Background::Worker
     }
 
@@ -263,12 +277,11 @@ fn adopt_page(browser: &Arc<Browser>, info: Arc<TargetInfo>) {
     let Some(id) = extension_of(&info.url).map(str::to_owned) else {
         return;
     };
+    let key = log_key(info.browser_context_id.as_deref(), &id);
     let gate = {
         let state = browser.extensions.lock().expect("extensions lock");
-        if !state.logs.contains_key(&id)
-            || state.sessions.contains_key(&info.target_id)
-            || Kind::of(&info) != Some(Kind::Page)
-        {
+        let capturing = state.logs.contains_key(&key) || state.logs.contains_key(&(None, id.clone()));
+        if !capturing || state.sessions.contains_key(&info.target_id) || Kind::of(&info) != Some(Kind::Page) {
             return;
         }
         Arc::clone(&state.gate)
@@ -313,7 +326,13 @@ async fn attach(browser: &Arc<Browser>, target: &TargetInfo, extension: &str, ki
         // Recorded before `Runtime.enable`, whose replayed messages arrive before its reply.
         let replaced = browser.extensions.lock().expect("extensions lock").sessions.insert(
             target.target_id.clone(),
-            Attached { session: Arc::clone(&session), extension, kind, logging: false },
+            Attached {
+                session: Arc::clone(&session),
+                context: target.browser_context_id.clone(),
+                extension,
+                kind,
+                logging: false,
+            },
         );
         if let Some(replaced) = replaced {
             detach(&browser.cdp, &replaced.session).await;
@@ -479,12 +498,16 @@ impl Debugger<'_> {
     }
 
     pub fn capturing(&self, id: &str) -> bool {
-        self.state().logs.contains_key(id)
+        self.state().logs.contains_key(&log_key(self.context, id))
     }
 
     /// Whether hba holds a session on the extension's worker or background page.
     pub fn worker_attached(&self, id: &str) -> bool {
-        self.state().sessions.values().any(|attached| attached.extension == id && attached.kind != Kind::Page)
+        self.state().sessions.values().any(|attached| {
+            attached.extension == id
+                && context_matches(attached.context.as_deref(), self.context)
+                && attached.kind != Kind::Page
+        })
     }
 
     /// A session for one command on the service worker or background page, starting a stopped worker.
@@ -630,15 +653,27 @@ impl Debugger<'_> {
     pub async fn capture(&self, ext: &Extension) -> Result<Capture> {
         let gate = self.gate();
         let guard = gate.lock().await;
+        let key = log_key(self.context, &ext.id);
         let (started, wake_worker) = {
             let mut state = self.state();
-            let started = !state.logs.contains_key(&ext.id);
-            state.logs.entry(ext.id.clone()).or_default();
-            (started, state.wakes_worker(ext))
+            let started = !state.logs.contains_key(&key);
+            state.logs.entry(key.clone()).or_default();
+            (started, state.wakes_worker(ext, self.context))
         };
+        let rollback = Undo::new({
+            let browser = Arc::clone(self.browser);
+            let key = key.clone();
+            async move {
+                if started {
+                    browser.extensions.lock().expect("extensions lock").logs.remove(&key);
+                }
+            }
+        });
         let attached = self.attach_capture(ext, wake_worker, started).await;
-        if attached.is_err() && started {
-            self.state().logs.remove(&ext.id);
+        if attached.is_err() {
+            rollback.finish().await;
+        } else {
+            rollback.disarm();
         }
         let (targets, woke, wake_error) = attached?;
         drop(guard);
@@ -703,6 +738,7 @@ impl Debugger<'_> {
         let worker = running(targets, Kind::Worker).map(|target| target.target_id.clone());
         let stale = self.state().take(|target, attached| {
             attached.extension == id
+                && context_matches(attached.context.as_deref(), self.context)
                 && match attached.kind {
                     Kind::Worker => worker.as_deref().is_some_and(|live| live != target),
                     Kind::BackgroundPage | Kind::Page => !targets.iter().any(|live| live.target_id == target),
@@ -726,7 +762,7 @@ impl Debugger<'_> {
     /// The last `last` captured console entries, after how many earlier ones are left out.
     pub fn entries(&self, id: &str, last: usize) -> (usize, Vec<Entry>) {
         let state = self.state();
-        let Some(log) = state.logs.get(id) else { return (0, Vec::new()) };
+        let Some(log) = state.logs.get(&log_key(self.context, id)) else { return (0, Vec::new()) };
         let earlier = log.entries.len().saturating_sub(last);
         (earlier, log.entries.iter().skip(earlier).cloned().collect())
     }
@@ -734,7 +770,7 @@ impl Debugger<'_> {
     /// Forgets captured entries, those already received included; returns how many there were.
     pub async fn clear(&self, id: &str) -> usize {
         self.flush().await;
-        self.state().logs.get_mut(id).map_or(0, |log| {
+        self.state().logs.get_mut(&log_key(self.context, id)).map_or(0, |log| {
             let count = log.entries.len();
             log.clear();
             count
@@ -743,7 +779,9 @@ impl Debugger<'_> {
 
     /// Detaches every session of the extension, keeping its captured console.
     pub async fn release(&self, id: &str) {
-        let sessions = self.state().take(|_, attached| attached.extension == id);
+        let sessions = self
+            .state()
+            .take(|_, attached| attached.extension == id && context_matches(attached.context.as_deref(), self.context));
         for session in sessions {
             detach(&self.browser.cdp, &session).await;
         }
@@ -751,7 +789,7 @@ impl Debugger<'_> {
 
     /// Detaches every session of the extension and drops its captured console.
     pub async fn forget(&self, id: &str) {
-        self.state().logs.remove(id);
+        self.state().logs.remove(&log_key(self.context, id));
         self.release(id).await;
     }
 }
@@ -767,37 +805,60 @@ pub struct Helper {
 impl Helper {
     /// Opens `url` (`about:blank` or a browser page) in the debugger's profile.
     pub async fn open(debugger: &Debugger<'_>, url: &str) -> Result<Self> {
-        let browser = debugger.browser;
-        if debugger.context.is_some() || debugger.default_profile {
-            let mut params = json!({"url": "about:blank", "hidden": true, "background": true});
-            if let Some(context) = debugger.context {
-                params["browserContextId"] = json!(context);
+        let browser = Arc::clone(debugger.browser);
+        let context = debugger.context.map(str::to_owned);
+        let default_profile = debugger.default_profile;
+        let profile = debugger.profile.clone();
+        let url = url.to_owned();
+        // Run target creation + Undo guard setup in its own task so cancellation cannot leak the target.
+        crate::devtools::to_completion(async move {
+            if context.is_some() || default_profile {
+                let mut params = json!({"url": "about:blank", "hidden": true, "background": true});
+                if let Some(context) = &context {
+                    params["browserContextId"] = json!(context);
+                }
+                match browser.cdp.call::<Created>("Target.createTarget", params, None).await {
+                    Ok(created) => return Self::hidden(&browser, &created.target_id, &url).await,
+                    // Helium creates targets only in its default profile; elsewhere a tab stands in.
+                    Err(error) if format!("{error:#}").contains("Failed to find browser context") => {}
+                    Err(error) => return Err(error.context("opening a hidden helper page")),
+                }
             }
-            match browser.cdp.call::<Created>("Target.createTarget", params, None).await {
-                Ok(created) => return Self::hidden(browser, &created.target_id, url).await,
-                // Helium creates targets only in its default profile; elsewhere a tab stands in.
-                Err(error) if format!("{error:#}").contains("Failed to find browser context") => {}
-                Err(error) => return Err(error.context("opening a hidden helper page")),
+            let tab = browser.create_tab(&profile, true).await?;
+            let close = closing(&browser, &tab);
+            let page = browser.attach(&tab).await?;
+            if url != "about:blank" {
+                page.goto(&url, LoadState::Load, HELPER_LOAD).await?;
             }
-        }
-        let tab = browser.create_tab(debugger.profile, true).await?;
-        let close = closing(browser, &tab);
-        let page = browser.attach(&tab).await?;
-        if url != "about:blank" {
-            page.goto(url, LoadState::Load, HELPER_LOAD).await?;
-        }
-        Ok(Self { session: page.session()?, close })
+            Ok(Self { session: page.session()?, close })
+        })
+        .await
     }
 
     async fn hidden(browser: &Arc<Browser>, target: &str, url: &str) -> Result<Self> {
         let close = closing(browser, target);
         let attached: crate::page::Attached =
             browser.cdp.call("Target.attachToTarget", json!({"targetId": target, "flatten": true}), None).await?;
+        let session: Arc<str> = Arc::from(attached.session_id);
         if url != "about:blank" {
-            // Answered once the navigation commits, so the new document is ready for evaluation.
-            browser.cdp.send("Page.navigate", json!({"url": url}), Some(&attached.session_id)).await?;
+            browser.cdp.send("Page.navigate", json!({"url": url}), Some(&session)).await?;
+            let deadline = Instant::now() + HELPER_LOAD;
+            let check = if url.ends_with("://extensions/") {
+                "document.readyState === 'complete' && typeof chrome?.developerPrivate?.getExtensionsInfo === 'function'"
+            } else {
+                "document.readyState === 'complete'"
+            };
+            while Instant::now() < deadline {
+                if let Ok(value) =
+                    crate::page::evaluate_on(&browser.cdp, &session, None, check, false, Duration::from_secs(2)).await
+                    && value.as_bool() == Some(true)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
         }
-        Ok(Self { session: Arc::from(attached.session_id), close })
+        Ok(Self { session, close })
     }
 
     pub async fn close(self) {
@@ -898,15 +959,22 @@ mod tests {
     #[test]
     fn state_routes_events_to_the_extension_log() {
         let mut state = State::default();
+        let key = log_key(Some("C1"), ID);
         state.sessions.insert(
             "PAGE1".to_owned(),
-            Attached { session: Arc::from("S1"), extension: ID.to_owned(), kind: Kind::Page, logging: true },
+            Attached {
+                session: Arc::from("S1"),
+                context: Some("C1".to_owned()),
+                extension: ID.to_owned(),
+                kind: Kind::Page,
+                logging: true,
+            },
         );
-        state.logs.insert(ID.to_owned(), Log::default());
+        state.logs.insert(key.clone(), Log::default());
         let log =
             event("Runtime.consoleAPICalled", &json!({"type": "log", "args": [{"type": "string", "value": "hi"}]}));
         assert!(state.record(&log).is_none());
-        assert_eq!(state.logs[ID].entries.len(), 1);
+        assert_eq!(state.logs[&key].entries.len(), 1);
         let away = event(
             "Runtime.executionContextCreated",
             &json!({"context": {"id": 2, "origin": "https://example.com", "auxData": {"isDefault": true, "frameId": "PAGE1"}}}),
@@ -926,10 +994,11 @@ mod tests {
         };
         let mut state = State::default();
         // What a first capture that failed or was cancelled after recording the log leaves.
-        state.logs.insert(ID.to_owned(), Log::default());
-        assert!(state.wakes_worker(&ext), "capture ran before, but nothing logs the worker");
+        state.logs.insert(log_key(Some("C1"), ID), Log::default());
+        assert!(state.wakes_worker(&ext, Some("C1")), "capture ran before, but nothing logs the worker");
         let session = |extension: &str, kind: Kind, logging: bool| Attached {
             session: Arc::from("S1"),
+            context: Some("C1".to_owned()),
             extension: extension.to_owned(),
             kind,
             logging,
@@ -937,12 +1006,16 @@ mod tests {
         state.sessions.insert("PAGE".to_owned(), session(ID, Kind::Page, true));
         state.sessions.insert("OTHER".to_owned(), session("blockjmkbacgjkknlgpkjjiijinjdanf", Kind::Worker, true));
         state.sessions.insert("W".to_owned(), session(ID, Kind::Worker, false));
-        assert!(state.wakes_worker(&ext), "pages, other extensions and a worker whose Runtime is not on yet");
+        assert!(
+            state.wakes_worker(&ext, Some("C1")),
+            "pages, other extensions and a worker whose Runtime is not on yet"
+        );
         state.sessions.insert("W".to_owned(), session(ID, Kind::Worker, true));
-        assert!(!state.wakes_worker(&ext), "a logged worker starts on its own events");
+        assert!(!state.wakes_worker(&ext, Some("C1")), "a logged worker starts on its own events");
+        assert!(state.wakes_worker(&ext, Some("C2")), "another profile has no logged worker");
         state.sessions.clear();
         ext.enabled = false;
-        assert!(!state.wakes_worker(&ext), "a disabled extension has no worker to start");
+        assert!(!state.wakes_worker(&ext, Some("C1")), "a disabled extension has no worker to start");
     }
 
     #[test]

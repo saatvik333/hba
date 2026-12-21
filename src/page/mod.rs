@@ -47,6 +47,8 @@ pub enum Signal {
 
 #[derive(Debug, Clone)]
 pub struct Dialog {
+    pub id: u64,
+    pub session: Arc<str>,
     pub kind: String,
     pub message: String,
     pub default_prompt: String,
@@ -150,6 +152,7 @@ struct State {
     /// stops loading just before it commits.
     history: bool,
     dialog: Option<Dialog>,
+    next_dialog: u64,
     /// Alerts accepted automatically since the last report.
     notes: Vec<String>,
     mouse: (f64, f64),
@@ -220,6 +223,10 @@ pub struct Page {
     pub devtools: Mutex<crate::devtools::State>,
     /// Permission overrides `hba perms grant` made, restored on release.
     pub permissions: Mutex<crate::storage::Grants>,
+    /// Serializes `Fetch.enable` / `Fetch.disable` updates across sessions of this tab.
+    pub fetch_gate: tokio::sync::Mutex<()>,
+    /// Domain allow/deny policy enforced on document requests when active.
+    domain_policy: Mutex<crate::policy::DomainPolicy>,
 }
 
 /// The reply of `Target.attachToTarget`.
@@ -274,6 +281,8 @@ impl Page {
             emulation: Mutex::default(),
             devtools: Mutex::default(),
             permissions: Mutex::default(),
+            fetch_gate: tokio::sync::Mutex::new(()),
+            domain_policy: Mutex::default(),
         });
         // A command cancelled before the page is ready lets go of the tab again.
         let undo = Undo::new({
@@ -368,6 +377,7 @@ impl Page {
             self.cdp.unroute(session);
         }
         self.cdp.unroute(&self.tab_session);
+        self.devtools.lock().expect("devtools lock").on_detached(None);
         let _ = self.signals.send(Signal::Detached);
     }
 
@@ -504,6 +514,10 @@ impl Page {
         self.state().loader.clone()
     }
 
+    pub fn state_pending(&self) -> Option<String> {
+        self.state().pending.clone()
+    }
+
     /// Frame id for a ref prefix sequence (0 = main frame).
     pub fn frame_by_seq(&self, seq: u32) -> Option<String> {
         let state = self.state();
@@ -552,6 +566,16 @@ impl Page {
         *self.humanize.lock().expect("humanize lock") = humanize;
     }
 
+    /// Current domain policy applied to document requests on this tab.
+    pub fn domain_policy(&self) -> crate::policy::DomainPolicy {
+        self.domain_policy.lock().expect("domain policy lock").clone()
+    }
+
+    /// Updates the domain policy enforced by `Fetch` on this tab.
+    pub fn set_domain_policy(&self, policy: crate::policy::DomainPolicy) {
+        *self.domain_policy.lock().expect("domain policy lock") = policy;
+    }
+
     /// Sends an input event and waits for the page to take it. A dialog the event opens blocks
     /// the page, so it ends the wait: the event was delivered, and the dialog is reported for
     /// the agent to handle.
@@ -586,13 +610,15 @@ impl Page {
 
     pub async fn handle_dialog(&self, accept: bool, text: Option<&str>) -> Result<Dialog> {
         let dialog = self.dialog().context("no dialog is open")?;
-        let session = self.session()?;
         let mut params = json!({"accept": accept});
         if let Some(text) = text {
             params["promptText"] = json!(text);
         }
-        self.cdp.send("Page.handleJavaScriptDialog", params, Some(&session)).await?;
-        self.state().dialog = None;
+        self.cdp.send("Page.handleJavaScriptDialog", params, Some(&dialog.session)).await?;
+        let mut state = self.state();
+        if state.dialog.as_ref().is_some_and(|current| current.id == dialog.id) {
+            state.dialog = None;
+        }
         Ok(dialog)
     }
 

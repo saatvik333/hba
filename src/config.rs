@@ -24,8 +24,66 @@ pub enum Humanize {
 pub enum BrowserKind {
     Helium,
     Chrome,
+    Chromium,
     Brave,
+    Edge,
+    Vivaldi,
+    Opera,
 }
+
+/// Configured browser choice (`auto` picks a running or installed Chromium browser).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ConfiguredBrowser {
+    Auto,
+    Helium,
+    Chrome,
+    Chromium,
+    Brave,
+    Edge,
+    Vivaldi,
+    Opera,
+}
+
+impl ConfiguredBrowser {
+    fn concrete(self) -> Option<BrowserKind> {
+        match self {
+            Self::Auto => None,
+            Self::Helium => Some(BrowserKind::Helium),
+            Self::Chrome => Some(BrowserKind::Chrome),
+            Self::Chromium => Some(BrowserKind::Chromium),
+            Self::Brave => Some(BrowserKind::Brave),
+            Self::Edge => Some(BrowserKind::Edge),
+            Self::Vivaldi => Some(BrowserKind::Vivaldi),
+            Self::Opera => Some(BrowserKind::Opera),
+        }
+    }
+
+    fn from_env(value: &str) -> Result<Self> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "helium" => Ok(Self::Helium),
+            "chrome" => Ok(Self::Chrome),
+            "chromium" => Ok(Self::Chromium),
+            "brave" => Ok(Self::Brave),
+            "edge" => Ok(Self::Edge),
+            "vivaldi" => Ok(Self::Vivaldi),
+            "opera" => Ok(Self::Opera),
+            _ => bail!("HBA_BROWSER must be auto, helium, chrome, chromium, brave, edge, vivaldi or opera"),
+        }
+    }
+}
+
+/// Priority order when `browser = "auto"`.
+pub const AUTO_BROWSERS: [BrowserKind; 7] = [
+    BrowserKind::Helium,
+    BrowserKind::Chrome,
+    BrowserKind::Chromium,
+    BrowserKind::Brave,
+    BrowserKind::Edge,
+    BrowserKind::Vivaldi,
+    BrowserKind::Opera,
+];
 
 impl BrowserKind {
     /// Its name in messages.
@@ -33,7 +91,11 @@ impl BrowserKind {
         match self {
             Self::Helium => "Helium",
             Self::Chrome => "Chrome",
+            Self::Chromium => "Chromium",
             Self::Brave => "Brave",
+            Self::Edge => "Edge",
+            Self::Vivaldi => "Vivaldi",
+            Self::Opera => "Opera",
         }
     }
 
@@ -42,24 +104,36 @@ impl BrowserKind {
         match self {
             Self::Helium => "helium",
             Self::Chrome => "chrome",
+            Self::Chromium => "chromium",
             Self::Brave => "brave",
+            Self::Edge => "msedge",
+            Self::Vivaldi => "vivaldi-bin",
+            Self::Opera => "opera",
         }
     }
 
     /// Default user data directory, under `$XDG_CONFIG_HOME`.
-    fn data_dir(self) -> &'static str {
+    pub fn data_dir(self) -> &'static str {
         match self {
             Self::Helium => "net.imput.helium",
             Self::Chrome => "google-chrome",
+            Self::Chromium => "chromium",
             Self::Brave => "BraveSoftware/Brave-Browser",
+            Self::Edge => "microsoft-edge",
+            Self::Vivaldi => "vivaldi",
+            Self::Opera => "opera",
         }
     }
 
-    fn launcher(self) -> &'static str {
+    pub fn launcher(self) -> &'static str {
         match self {
             Self::Helium => "helium-browser",
             Self::Chrome => "google-chrome-stable",
+            Self::Chromium => "chromium",
             Self::Brave => "brave",
+            Self::Edge => "microsoft-edge-stable",
+            Self::Vivaldi => "vivaldi-stable",
+            Self::Opera => "opera",
         }
     }
 
@@ -68,15 +142,20 @@ impl BrowserKind {
         match self {
             Self::Helium => "helium-browser-flags.conf",
             Self::Chrome => "chrome-flags.conf",
+            Self::Chromium => "chromium-flags.conf",
             Self::Brave => "brave-flags.conf",
+            Self::Edge => "edge-flags.conf",
+            Self::Vivaldi => "vivaldi-flags.conf",
+            Self::Opera => "opera-flags.conf",
         }
     }
 
     /// Scheme of its internal pages (`chrome://extensions`).
     pub fn scheme(self) -> &'static str {
         match self {
-            Self::Helium | Self::Chrome => "chrome",
+            Self::Helium | Self::Chrome | Self::Chromium | Self::Vivaldi | Self::Opera => "chrome",
             Self::Brave => "brave",
+            Self::Edge => "edge",
         }
     }
 
@@ -86,6 +165,29 @@ impl BrowserKind {
     }
 }
 
+/// Resolves `browser = "auto"`: prefers a running browser with a live DevTools endpoint, else
+/// any running Chromium browser, else the first installed launcher, else Helium.
+fn detect_browser() -> BrowserKind {
+    let config_home = xdg("XDG_CONFIG_HOME", ".config");
+    let mut first_running = None;
+    for kind in AUTO_BROWSERS {
+        let dir = config_home.join(kind.data_dir());
+        if crate::endpoint::running_kind(&dir, kind.process()) {
+            if crate::endpoint::has_active_endpoint(&dir, kind) {
+                return kind;
+            }
+            first_running.get_or_insert(kind);
+        }
+    }
+    if let Some(kind) = first_running {
+        return kind;
+    }
+    AUTO_BROWSERS
+        .into_iter()
+        .find(|kind| crate::system::which(Path::new(kind.launcher())).is_some())
+        .unwrap_or(BrowserKind::Helium)
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub browser: BrowserKind,
@@ -93,6 +195,8 @@ pub struct Config {
     pub user_data_dir: PathBuf,
     /// Executable that starts the browser or opens a profile window in the running instance.
     pub launcher: PathBuf,
+    /// Optional `/proc/PID/comm` override for custom Chromium forks.
+    pub process_name: String,
     /// Profile for new tabs when no flag, environment or workspace rule picks one.
     pub default_profile: Option<String>,
     /// Short names for profiles, e.g. `work = "Modo - Work"`.
@@ -102,8 +206,16 @@ pub struct Config {
     /// Daemon exits after this long without requests (`None` = never).
     pub idle: Option<Duration>,
     pub humanize: Humanize,
-    /// Session tabs go into a tab group per session.
+    /// DOM quiet wait after actions (`Duration::ZERO` skips it).
+    pub settle: Duration,
+    /// Agent tabs go into one `hba` tab group per window.
     pub tab_groups: bool,
+    /// Domain allowlist/denylist enforced on navigations and document requests.
+    pub domain_policy: crate::policy::DomainPolicy,
+    /// Top-level command names blocked by policy.
+    pub deny_commands: Vec<String>,
+    /// Wrap untrusted page-derived output in random-nonce boundary markers.
+    pub content_boundaries: bool,
     /// Explicit DevTools WebSocket URL; skips discovery and owner verification.
     pub cdp_url: Option<String>,
     /// `user_data_dir` is the browser's default one.
@@ -114,13 +226,22 @@ pub struct Config {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
-    browser: Option<BrowserKind>,
+    browser: Option<ConfiguredBrowser>,
     user_data_dir: Option<String>,
     launcher: Option<String>,
+    process: Option<String>,
     default_profile: Option<String>,
     idle_minutes: Option<u64>,
     humanize: Option<Humanize>,
+    settle_ms: Option<u64>,
     tab_groups: Option<bool>,
+    #[serde(default)]
+    allowed_domains: Vec<String>,
+    #[serde(default)]
+    blocked_domains: Vec<String>,
+    #[serde(default)]
+    deny_commands: Vec<String>,
+    content_boundaries: Option<bool>,
     #[serde(default)]
     aliases: BTreeMap<String, String>,
     #[serde(default)]
@@ -130,10 +251,13 @@ struct File {
 /// Daemon idle lifetime when the config sets none (or does not load).
 pub const DEFAULT_IDLE: Duration = Duration::from_secs(30 * 60);
 
+/// Default DOM-quiet settle duration after input actions.
+pub const DEFAULT_SETTLE: Duration = Duration::from_millis(100);
+
 impl Config {
     /// Loads the file named by `HBA_CONFIG`, else the XDG default (absent is fine), then applies overrides.
     pub fn load() -> Result<Self> {
-        let explicit = env::var_os("HBA_CONFIG").map(PathBuf::from);
+        let explicit = env::var_os("HBA_CONFIG").filter(|v| !v.is_empty()).map(PathBuf::from);
         let path = explicit.clone().unwrap_or_else(|| xdg("XDG_CONFIG_HOME", ".config").join("hba/config.toml"));
         let (file, source) = match fs::metadata(&path) {
             Ok(meta) => {
@@ -150,6 +274,7 @@ impl Config {
     /// True when the config file changed since it was loaded.
     pub fn is_stale(&self) -> bool {
         let current = env::var_os("HBA_CONFIG")
+            .filter(|v| !v.is_empty())
             .map_or_else(|| xdg("XDG_CONFIG_HOME", ".config").join("hba/config.toml"), PathBuf::from);
         let modified = fs::metadata(&current).and_then(|meta| meta.modified()).ok();
         match (&self.source, modified) {
@@ -162,21 +287,19 @@ impl Config {
     fn from_file(file: File, source: Option<(PathBuf, SystemTime)>) -> Result<Self> {
         // Errors about a key of the file name the file too.
         let at = source.as_ref().map_or_else(String::new, |(path, _)| format!(" in {}", path.display()));
-        let browser = match env::var("HBA_BROWSER") {
-            Ok(value) => match value.as_str() {
-                "helium" => BrowserKind::Helium,
-                "chrome" => BrowserKind::Chrome,
-                "brave" => BrowserKind::Brave,
-                _ => bail!("HBA_BROWSER must be helium, chrome or brave"),
-            },
-            Err(_) => file.browser.unwrap_or(BrowserKind::Helium),
+        let chosen = match env::var("HBA_BROWSER") {
+            Ok(value) => ConfiguredBrowser::from_env(&value)?,
+            Err(_) => file.browser.unwrap_or(ConfiguredBrowser::Helium),
         };
+        let browser = chosen.concrete().unwrap_or_else(detect_browser);
         let default_dir = xdg("XDG_CONFIG_HOME", ".config").join(browser.data_dir());
         let user_data_dir = setting("HBA_USER_DATA_DIR", file.user_data_dir, "user_data_dir", &at)?
             .map_or_else(|| default_dir.clone(), |dir| expand(&dir));
         let default_data_dir = normalize(&user_data_dir) == normalize(&default_dir);
         let launcher = setting("HBA_LAUNCHER", file.launcher, "launcher", &at)?
             .map_or_else(|| PathBuf::from(browser.launcher()), |path| expand(&path));
+        let process_name =
+            setting("HBA_PROCESS", file.process, "process", &at)?.unwrap_or_else(|| browser.process().to_owned());
         let humanize = match env::var("HBA_HUMANIZE") {
             Ok(value) => match value.as_str() {
                 "auto" => Humanize::Auto,
@@ -185,6 +308,29 @@ impl Config {
                 _ => bail!("HBA_HUMANIZE must be auto, always or never"),
             },
             Err(_) => file.humanize.unwrap_or(Humanize::Auto),
+        };
+        let settle = match env::var("HBA_SETTLE_MS") {
+            Ok(value) => {
+                let ms: u64 = value.parse().context("HBA_SETTLE_MS must be milliseconds (0..=10000)")?;
+                if ms > 10_000 {
+                    bail!("HBA_SETTLE_MS must be at most 10000");
+                }
+                Duration::from_millis(ms)
+            }
+            Err(_) => match file.settle_ms {
+                None => DEFAULT_SETTLE,
+                Some(ms) if ms <= 10_000 => Duration::from_millis(ms),
+                Some(_) => bail!("settle_ms{at} must be at most 10000"),
+            },
+        };
+        let allowed = env_list("HBA_ALLOWED_DOMAINS").unwrap_or(file.allowed_domains);
+        let blocked = env_list("HBA_BLOCKED_DOMAINS").unwrap_or(file.blocked_domains);
+        let domain_policy = crate::policy::DomainPolicy::new(allowed, blocked);
+        let raw_denied = env_list("HBA_DENY_COMMANDS").unwrap_or(file.deny_commands);
+        let deny_commands = crate::policy::validate_denied(&raw_denied, &at)?;
+        let content_boundaries = match env::var("HBA_CONTENT_BOUNDARIES") {
+            Ok(value) => matches!(value.as_str(), "1" | "true" | "yes" | "on"),
+            Err(_) => file.content_boundaries.unwrap_or(false),
         };
         let cdp_url = env::var("HBA_CDP").ok().filter(|url| !url.is_empty());
         if let Some(url) = &cdp_url
@@ -223,12 +369,17 @@ impl Config {
             browser,
             user_data_dir,
             launcher,
+            process_name,
             default_profile: file.default_profile,
             aliases: file.aliases,
             workspaces,
             idle,
             humanize,
+            settle,
             tab_groups: file.tab_groups.unwrap_or(true),
+            domain_policy,
+            deny_commands,
+            content_boundaries,
             cdp_url,
             default_data_dir,
             source,
@@ -249,7 +400,15 @@ impl Config {
 
     /// Whether `other` names the same browser instance: a connection made for one serves the other.
     pub fn same_browser(&self, other: &Config) -> bool {
-        self.browser == other.browser && self.user_data_dir == other.user_data_dir && self.cdp_url == other.cdp_url
+        self.browser == other.browser
+            && self.user_data_dir == other.user_data_dir
+            && self.process_name == other.process_name
+            && self.cdp_url == other.cdp_url
+    }
+
+    /// Configured domain allow/deny policy.
+    pub fn domain_policy(&self) -> &crate::policy::DomainPolicy {
+        &self.domain_policy
     }
 
     /// Whether the browser ignores `--remote-debugging-port`: Chrome 136 and later does on its
@@ -263,6 +422,11 @@ impl Config {
     pub fn flags_file(&self) -> PathBuf {
         xdg("XDG_CONFIG_HOME", ".config").join(self.browser.flags_file())
     }
+}
+
+fn env_list(var: &str) -> Option<Vec<String>> {
+    let raw = env::var(var).ok()?;
+    Some(raw.split(',').map(str::trim).filter(|entry| !entry.is_empty()).map(str::to_owned).collect())
 }
 
 /// An `HBA_*` variable, else the file's `key`; errors name whichever was set (`at`: the file).
@@ -392,8 +556,22 @@ mod tests {
         let brave = config("browser = 'brave'").unwrap();
         assert_eq!(brave.user_data_dir, xdg("XDG_CONFIG_HOME", ".config").join("BraveSoftware/Brave-Browser"));
         assert!(!brave.ignores_port_flag());
+        let edge = config("browser = 'edge'").unwrap();
+        assert_eq!(edge.browser.process(), "msedge");
+        let chromium = config("browser = 'chromium'").unwrap();
+        assert_eq!(chromium.user_data_dir, xdg("XDG_CONFIG_HOME", ".config").join("chromium"));
+        let custom = config("browser = 'chromium'\nprocess = 'ungoogled'").unwrap();
+        assert_eq!(custom.process_name, "ungoogled");
+        assert!(config("browser = 'auto'").is_ok());
+        assert_eq!(config("settle_ms = 0").unwrap().settle, Duration::ZERO);
+        assert!(config("settle_ms = 20000").is_err());
         let error = config("browser = 'firefox'").unwrap_err().to_string();
-        assert!(error.contains("expected one of `helium`, `chrome`, `brave`"), "{error}");
+        assert!(
+            error.contains(
+                "expected one of `auto`, `helium`, `chrome`, `chromium`, `brave`, `edge`, `vivaldi`, `opera`"
+            ),
+            "{error}"
+        );
     }
 
     #[test]

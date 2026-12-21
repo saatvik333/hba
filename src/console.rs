@@ -202,9 +202,12 @@ impl Log {
     }
 
     /// Records a message, cut to [`MAX_KEPT`] characters, dropping the oldest beyond [`CAPACITY`].
-    pub fn push(&mut self, level: Level, mut text: String, location: String, exception: bool) {
+    pub fn push(&mut self, level: Level, mut text: String, mut location: String, exception: bool) {
         if text.len() > MAX_KEPT {
             text = crate::output::truncate(&text, MAX_KEPT).into_owned();
+        }
+        if location.len() > 256 {
+            location = crate::output::truncate(&location, 256).into_owned();
         }
         self.seq += 1;
         if self.entries.len() == CAPACITY {
@@ -249,17 +252,22 @@ fn epoch_millis() -> f64 {
 }
 
 /// Pages where detection does not matter: the developer's own and the browser's. A `blob:`
-/// document belongs to the origin that made it; `about:blank` can be scripted by its opener.
+/// document belongs to the origin that made it (at most one `blob:` layer is unwrapped);
+/// `about:blank` can be scripted by its opener.
 pub fn is_local_url(url: &str) -> bool {
+    let url = url
+        .strip_prefix("blob:")
+        .or_else(|| url.get(..5).filter(|p| p.eq_ignore_ascii_case("blob:")).map(|_| &url[5..]))
+        .unwrap_or(url);
     let Some((scheme, rest)) = url.split_once(':') else {
         return false;
     };
-    match scheme {
+    let scheme = scheme.to_ascii_lowercase();
+    match scheme.as_str() {
         "file" | "chrome-extension" | "data" | "chrome" | "devtools" => true,
-        "blob" => is_local_url(rest),
         "http" | "https" | "ws" | "wss" => {
-            let host = crate::output::host_of(rest.trim_start_matches('/'));
-            let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+            let host = crate::output::host_of(rest.trim_start_matches(['/', '\\'])).to_ascii_lowercase();
+            let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(&host);
             host == "localhost"
                 || host.ends_with(".localhost")
                 || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
@@ -272,7 +280,15 @@ pub fn is_local_url(url: &str) -> bool {
 /// Turns capture on or off to match the policy and where the main frame is and is going, and
 /// waits for the browser to confirm.
 pub async fn apply(page: &Page) -> Result<()> {
+    let want = {
+        let (url, pending) = page.urls();
+        page.console.lock().expect("console lock").wanted(&url, pending.as_deref())
+    };
     let Some(task) = switch(page)? else { return Ok(()) };
+    if !want {
+        // Detaching a secondary session is browser-level and works even during an open dialog.
+        return task.await.context("switching console capture")?;
+    }
     // A dialog cuts the wait short; the task still finishes on its own.
     page.guarded(async { task.await.context("switching console capture")? }).await
 }
@@ -348,7 +364,19 @@ async fn attached(page: &Page, turn: u64, reply: Result<Box<RawValue>>) -> Resul
         page.cdp.send("Runtime.enable", json!({}), Some(&session)),
         page.cdp.send("Log.enable", json!({}), Some(&session)),
     );
-    runtime.and(events)
+    let outcome = runtime.and(events);
+    if outcome.is_err() && current() {
+        {
+            let mut log = page.console.lock().expect("console lock");
+            log.active = false;
+            log.turn += 1;
+            log.session = None;
+        }
+        page.cdp.unroute(&session);
+        page.forget_contexts(&session);
+        page.cdp.send("Target.detachFromTarget", json!({"sessionId": &*session}), None).await.ok();
+    }
+    outcome
 }
 
 /// hba's console session, if attached.
@@ -389,8 +417,10 @@ pub async fn on_session(page: &Page, session: &str) {
 pub fn on_event(page: &Page, event: &Event) {
     let mut log = page.console.lock().expect("console lock");
     let Some(session) = event.session.as_deref() else { return };
-    if log.session.as_deref() == Some(session) || log.detached.as_deref() == Some(session) {
+    if log.session.as_deref() == Some(session) {
         record(&mut log, event);
+    } else if log.detached.as_deref() == Some(session) {
+        record_inner(&mut log, event, true);
     }
 }
 
@@ -398,6 +428,10 @@ pub fn on_event(page: &Page, event: &Event) {
 /// (`Runtime.exceptionThrown`) or browser message (`Log.entryAdded`) to `log`; ignores other events
 /// and replays of messages captured already.
 pub fn record(log: &mut Log, event: &Event) {
+    record_inner(log, event, false);
+}
+
+fn record_inner(log: &mut Log, event: &Event, from_detached: bool) {
     match event.method.as_str() {
         "Runtime.consoleAPICalled" => {
             #[derive(Deserialize)]
@@ -415,7 +449,7 @@ pub fn record(log: &mut Log, event: &Event) {
             let Ok(called) = event.parse::<Called>() else {
                 return;
             };
-            if log.captured(called.timestamp) {
+            if !from_detached && log.captured(called.timestamp) {
                 return;
             }
             let level = match called.kind.as_str() {

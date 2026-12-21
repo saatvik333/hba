@@ -29,6 +29,7 @@ mod network;
 mod niri;
 mod output;
 mod page;
+mod policy;
 mod profiles;
 mod routes;
 mod script;

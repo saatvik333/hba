@@ -60,10 +60,21 @@ impl std::error::Error for ProtocolError {}
 
 type Pending = HashMap<u64, oneshot::Sender<Result<Box<RawValue>, ProtocolError>>>;
 
-/// Cheap to clone; all clones share the socket.
+/// Cheap to clone; all clones share the socket. Dropping the last clone closes the socket and
+/// stops its reading and writing tasks.
 #[derive(Clone)]
 pub struct Cdp {
+    handle: Arc<Handle>,
+}
+
+struct Handle {
     inner: Arc<Inner>,
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.inner.shut_down();
+    }
 }
 
 struct Inner {
@@ -117,6 +128,7 @@ impl Cdp {
             stop: watch::channel(false).0,
         });
         let mut stopped = inner.stop.subscribe();
+        let writer = Arc::clone(&inner);
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -129,6 +141,7 @@ impl Cdp {
                     _ = stopped.changed() => break,
                 }
             }
+            writer.shut_down();
             let _ = sink.close().await;
         });
         let reader = Arc::clone(&inner);
@@ -146,18 +159,17 @@ impl Cdp {
             }
             reader.shut_down();
         });
-        Ok((Self { inner }, browser_rx))
+        Ok((Self { handle: Arc::new(Handle { inner }) }, browser_rx))
     }
 
     /// Closes the connection: calls in flight fail, routed event streams and the browser-level
     /// event stream end.
     pub fn close(&self) {
-        self.inner.shut_down();
-        self.inner.stop.send_replace(true);
+        self.handle.inner.shut_down();
     }
 
     pub fn is_closed(&self) -> bool {
-        self.inner.closed.load(Ordering::Acquire)
+        self.handle.inner.closed.load(Ordering::Acquire)
     }
 
     /// Sends a command and returns the raw `result` object.
@@ -192,16 +204,20 @@ impl Cdp {
 
     /// Writes a command to the socket and registers for its reply.
     fn post(&self, method: &str, params: impl Serialize, session: Option<&str>) -> Result<(Reply, Slot)> {
-        if self.is_closed() {
-            bail!("the connection to the browser is closed");
-        }
-        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let inner = &self.handle.inner;
+        let id = inner.next_id.fetch_add(1, Ordering::Relaxed);
         let text = serde_json::to_string(&Outgoing { id, method, session, params })?;
         let (tx, rx) = oneshot::channel();
-        self.inner.pending.lock().expect("pending lock").insert(id, tx);
+        {
+            let mut pending = inner.pending.lock().expect("pending lock");
+            if inner.closed.load(Ordering::Acquire) {
+                bail!("the connection to the browser is closed");
+            }
+            pending.insert(id, tx);
+        }
         // Removes the entry however the call ends, including when its future is dropped.
-        let slot = Slot { inner: Arc::clone(&self.inner), id };
-        if self.inner.outgoing.send(text).is_err() {
+        let slot = Slot { inner: Arc::clone(inner), id };
+        if inner.outgoing.send(text).is_err() {
             bail!("the connection to the browser is closed");
         }
         Ok((rx, slot))
@@ -225,11 +241,14 @@ impl Cdp {
 
     /// Delivers events of `session` to `events` until [`Cdp::unroute`].
     pub fn route(&self, session: &str, events: mpsc::UnboundedSender<Event>) {
-        self.inner.routes.lock().expect("routes lock").insert(Arc::from(session), events);
+        let mut routes = self.handle.inner.routes.lock().expect("routes lock");
+        if !self.handle.inner.closed.load(Ordering::Acquire) {
+            routes.insert(Arc::from(session), events);
+        }
     }
 
     pub fn unroute(&self, session: &str) {
-        self.inner.routes.lock().expect("routes lock").remove(session);
+        self.handle.inner.routes.lock().expect("routes lock").remove(session);
     }
 }
 
@@ -303,6 +322,7 @@ impl Inner {
         // Dropping the senders fails every waiter and ends every routed event stream.
         self.pending.lock().expect("pending lock").clear();
         self.routes.lock().expect("routes lock").clear();
+        self.stop.send_replace(true);
     }
 }
 
@@ -374,7 +394,7 @@ mod tests {
             cdp.raw_within("Page.slow", json!({}), None, Duration::from_millis(20)).await.expect_err("no answer");
         assert_eq!(error.to_string(), "Page.slow timed out after 0.02s");
         drop(cdp.start("Page.dropped", &json!({}), None, CALL_TIMEOUT).expect("send"));
-        assert!(cdp.inner.pending.lock().expect("pending lock").is_empty());
+        assert!(cdp.handle.inner.pending.lock().expect("pending lock").is_empty());
     }
 
     #[tokio::test]
@@ -422,5 +442,22 @@ mod tests {
                 Some(Ok(_)) => {}
             }
         }
+    }
+
+    #[tokio::test]
+    async fn dropping_all_handles_closes_the_connection() {
+        let (cdp, mut browser_events, mut browser) = connected().await;
+        drop(cdp);
+        assert!(browser_events.recv().await.is_none());
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match browser.next().await {
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+        })
+        .await;
+        assert!(closed.is_ok(), "dropping the last Cdp handle must close the WebSocket");
     }
 }

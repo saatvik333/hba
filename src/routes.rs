@@ -18,7 +18,7 @@ use crate::output;
 use crate::page::Page;
 
 /// The tab's interception rules, oldest first; the newest matching rule wins.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Rules {
     list: Vec<Rule>,
 }
@@ -112,13 +112,6 @@ impl Rules {
     pub fn find(&self, url: &str) -> Option<&Rule> {
         self.list.iter().rev().find(|rule| glob_match(&rule.pattern, url))
     }
-
-    /// `Fetch.enable` parameters pausing exactly the requests the rules match.
-    fn fetch_params(&self) -> Value {
-        let patterns: Vec<Value> =
-            self.list.iter().map(|rule| json!({"urlPattern": rule.pattern, "requestStage": "Request"})).collect();
-        json!({ "patterns": patterns })
-    }
 }
 
 /// One element of a glob.
@@ -179,12 +172,11 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
     tokens[p..].iter().all(|token| *token == Token::Star)
 }
 
-/// Makes every session of the tab pause exactly the requests the current rules match.
+/// Makes every session of the tab pause exactly the requests the current rules (and any
+/// configured domain policy) match.
 pub async fn apply(page: &Page) -> Result<()> {
-    let params = {
-        let rules = page.routes.lock().expect("routes lock");
-        (!rules.is_empty()).then(|| rules.fetch_params())
-    };
+    let _gate = page.fetch_gate.lock().await;
+    let params = fetch_params(page);
     let primary = page.session()?;
     let sessions = page.sessions();
     let params = params.as_ref();
@@ -204,16 +196,30 @@ pub async fn apply(page: &Page) -> Result<()> {
     Ok(())
 }
 
-/// Enables interception on a newly attached page or frame session when rules exist.
+/// Enables interception on a newly attached page or frame session when rules or domain policy exist.
 pub async fn on_session(page: &Page, session: &str) {
-    let params = {
-        let rules = page.routes.lock().expect("routes lock");
-        if rules.is_empty() {
-            return;
-        }
-        rules.fetch_params()
+    let _gate = page.fetch_gate.lock().await;
+    let Some(params) = fetch_params(page) else {
+        return;
     };
     page.cdp.send("Fetch.enable", params, Some(session)).await.ok();
+}
+
+fn fetch_params(page: &Page) -> Option<Value> {
+    let rules = page.routes.lock().expect("routes lock");
+    let has_policy = page.domain_policy().is_active();
+    if rules.is_empty() && !has_policy {
+        return None;
+    }
+    let mut patterns: Vec<Value> = if rules.is_empty() {
+        Vec::new()
+    } else {
+        rules.list.iter().map(|rule| json!({"urlPattern": rule.pattern, "requestStage": "Request"})).collect()
+    };
+    if has_policy {
+        patterns.push(json!({"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}));
+    }
+    Some(json!({"patterns": patterns}))
 }
 
 /// A request held by `Fetch.requestPaused`.
@@ -222,6 +228,8 @@ pub async fn on_session(page: &Page, session: &str) {
 struct Paused {
     request_id: String,
     request: PausedRequest,
+    #[serde(default)]
+    resource_type: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -243,11 +251,23 @@ pub fn on_event(page: &Page, event: &Event) {
     let Some(session) = event.session.clone() else {
         return;
     };
-    let action = page.routes.lock().expect("routes lock").find(&paused.request.url).map(|rule| rule.action.clone());
+    let blocked_by_policy = paused.resource_type.as_deref() == Some("Document")
+        && page.domain_policy().check_url(&paused.request.url).is_err();
+    let action = if blocked_by_policy {
+        Some(Action::Block)
+    } else {
+        page.routes.lock().expect("routes lock").find(&paused.request.url).map(|rule| rule.action.clone())
+    };
     let (method, params) = reply(&paused.request_id, action.as_ref(), &paused.request);
+    let request_id = paused.request_id;
     let cdp = page.cdp.clone();
     tokio::spawn(async move {
-        cdp.send(method, params, Some(&session)).await.ok();
+        if let Err(error) = cdp.send(method, params, Some(&session)).await {
+            eprintln!("hba: {method} failed for paused request: {error:#}");
+            cdp.send("Fetch.failRequest", json!({"requestId": request_id, "errorReason": "Failed"}), Some(&session))
+                .await
+                .ok();
+        }
     });
 }
 
@@ -274,16 +294,60 @@ fn reply(request_id: &str, action: Option<&Action>, request: &PausedRequest) -> 
                 && mock.header("access-control-allow-origin").is_none()
             {
                 headers.push(json!({"name": "Access-Control-Allow-Origin", "value": origin}));
-                headers.push(json!({"name": "Access-Control-Allow-Credentials", "value": "true"}));
+                if mock.header("access-control-allow-credentials").is_none() {
+                    headers.push(json!({"name": "Access-Control-Allow-Credentials", "value": "true"}));
+                }
             }
             let params = json!({
                 "requestId": request_id,
                 "responseCode": mock.status,
+                "responsePhrase": reason_phrase(mock.status),
                 "responseHeaders": headers,
                 "body": mock.body,
             });
             ("Fetch.fulfillRequest", params)
         }
+    }
+}
+
+/// Standard HTTP reason phrase for `status`, with a safe fallback for non-standard codes (which
+/// Chromium rejects unless `responsePhrase` is present).
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        412 => "Precondition Failed",
+        413 => "Content Too Large",
+        415 => "Unsupported Media Type",
+        418 => "I'm a teapot",
+        422 => "Unprocessable Content",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        other => match other / 100 {
+            2 => "OK",
+            3 => "Redirect",
+            4 => "Client Error",
+            _ => "Server Error",
+        },
     }
 }
 
@@ -297,7 +361,7 @@ fn preflight(request_id: &str, origin: Option<&str>, method: &str, request: &Pau
     if let Some(asked) = header(&request.headers, "access-control-request-headers") {
         headers.push(json!({"name": "Access-Control-Allow-Headers", "value": asked}));
     }
-    json!({"requestId": request_id, "responseCode": 204, "responseHeaders": headers, "body": ""})
+    json!({"requestId": request_id, "responseCode": 204, "responsePhrase": "No Content", "responseHeaders": headers, "body": ""})
 }
 
 /// A header of a protocol headers object, by case-insensitive name.

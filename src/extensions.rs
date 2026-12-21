@@ -28,7 +28,7 @@ use crate::console::Entry;
 use crate::daemon::Cx;
 use crate::devtools::{BUDGET, note_earlier};
 use crate::inspect::emit_budgeted;
-use crate::output::{self, render_value, short_url, truncate};
+use crate::output::{self, short_url, truncate};
 use crate::page::{ExecutionContext, Page};
 use crate::profiles::Profile;
 use crate::undo::Undo;
@@ -77,7 +77,12 @@ pub async fn ext(cx: &mut Cx<'_>, op: Option<ExtOp>) -> Result<()> {
                 cdp.send("Runtime.releaseObjectGroup", json!({"objectGroup": "hba"}), Some(&lease.session)).await.ok();
             }
             lease.end().await;
-            cx.say(render_value(&value?, RESULT_MAX));
+            let value = value?;
+            if cx.json {
+                cx.say(serde_json::to_string(&value)?);
+            } else {
+                cx.say(output::render_value_with_hint(&value, RESULT_MAX, "narrow the expression"));
+            }
             Ok(())
         }
         ExtOp::Logs { ext, last, clear } => {
@@ -492,12 +497,14 @@ async fn popup(cx: &mut Cx<'_>, scope: &Scope, ext: &Extension) -> Result<()> {
     crate::actions::after(cx, browser, &page, &mark, watch, false).await?;
     let origin = ext.origin();
     let mut opened = 0;
-    while let Ok(event) = created.try_recv() {
-        if let TargetEvent::Created(info) = event
-            && info.url.starts_with(&origin)
-        {
-            cx.say(format!("+ {} {}", info.kind, short_url(&info.url, 120)));
-            opened += 1;
+    loop {
+        match created.try_recv() {
+            Ok(TargetEvent::Created(info)) if info.url.starts_with(&origin) => {
+                cx.say(format!("+ {} {}", info.kind, short_url(&info.url, 120)));
+                opened += 1;
+            }
+            Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+            Err(_) => break,
         }
     }
     if opened == 0 {
@@ -515,11 +522,31 @@ async fn open_page(cx: &mut Cx<'_>, scope: &Scope, ext: &Extension, page: &str) 
     if !ext.enabled {
         bail!("{} is disabled", ext.name());
     }
-    if let Some(dir) = &ext.dir
-        && !page.contains("://")
+    let origin = ext.origin();
+    let path_part = page.split(['?', '#']).next().unwrap_or(page);
+    let rel = if let Some(rest) = page.strip_prefix(&origin) {
+        rest
+    } else if let Some((scheme, _)) = path_part.split_once(':')
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
     {
-        let file = page.split(['?', '#']).next().unwrap_or(page).trim_start_matches("./").trim_start_matches('/');
-        if !dir.join(file).is_file() {
+        bail!("expected an extension page path or {origin}..., not {page:?}");
+    } else {
+        page
+    };
+    if let Some(dir) = &ext.dir {
+        let file = rel.split(['?', '#']).next().unwrap_or(rel).trim_start_matches("./").trim_start_matches('/');
+        if Path::new(file)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+        {
+            bail!("{page:?} must stay inside {}'s directory", ext.name());
+        }
+        let target = dir.join(file);
+        let inside = std::fs::canonicalize(dir)
+            .ok()
+            .zip(std::fs::canonicalize(&target).ok())
+            .is_some_and(|(root, path)| path.starts_with(root) && path.is_file());
+        if !inside {
             bail!("{} has no {file}", ext.name());
         }
     }
@@ -588,7 +615,11 @@ async fn storage(
             let items: Items =
                 cdp.call("Extensions.getStorageItems", params(json!({"keys": [key]})), Some(session)).await?;
             let value = items.data.get(&key).with_context(|| format!("no {key:?} in {area} storage of {name}"))?;
-            cx.say(if cx.json { value.to_string() } else { render_value(value, RESULT_MAX) });
+            cx.say(if cx.json {
+                value.to_string()
+            } else {
+                output::render_value_with_hint(value, RESULT_MAX, "read the value with --json for full output")
+            });
         }
         Some(StorageOp::Set { key, value }) => {
             let value: Value = serde_json::from_str(&value).unwrap_or(Value::String(value));
@@ -661,7 +692,7 @@ async fn service_worker(cx: &mut Cx<'_>, scope: &Scope, ext: &Extension, action:
 /// page's main frame. `Runtime` reports the worlds; it is enabled on the page's session for this
 /// call only, which a website can notice, so the output says so there.
 pub async fn world_eval(cx: &mut Cx<'_>, page: &Arc<Page>, extension: &str, code: &str) -> Result<Value> {
-    let outcome = in_world(page, extension, code).await;
+    let outcome = in_world(page, extension, code, cx.timeout).await;
     if !page.is_local() && !cx.json {
         cx.say("Runtime was enabled on this website for the call, which anti-bot scripts can detect");
     }
@@ -670,7 +701,7 @@ pub async fn world_eval(cx: &mut Cx<'_>, page: &Arc<Page>, extension: &str, code
 
 /// [`world_eval`] without the message: `Runtime` is on from before the extension's world is
 /// looked for until after `code` ran, and off again however the call ends, cancelled included.
-async fn in_world(page: &Arc<Page>, extension: &str, code: &str) -> Result<Value> {
+async fn in_world(page: &Arc<Page>, extension: &str, code: &str, timeout: Duration) -> Result<Value> {
     let session = page.session()?;
     let frame = page.main_frame()?;
     // Contexts of this session are recorded only while this call keeps `Runtime` on.
@@ -681,7 +712,7 @@ async fn in_world(page: &Arc<Page>, extension: &str, code: &str) -> Result<Value
         .guarded(async {
             page.cdp.send("Runtime.enable", json!({}), Some(&session)).await?;
             let context = world_context(page, &session, &frame, extension).await?;
-            crate::page::evaluate_on(&page.cdp, &session, Some(context), code, false, crate::cdp::CALL_TIMEOUT).await
+            crate::page::evaluate_on(&page.cdp, &session, Some(context), code, false, timeout).await
         })
         .await;
     // A page showing a dialog answers nothing until it closes; dropping the guard leaves the
@@ -795,7 +826,7 @@ mod tests {
         let (page, _cdp, received) = attached_page().await;
         // No extension world shows up, so the call is still looking for it when it is dropped,
         // as the daemon drops a command whose client hung up.
-        let call = in_world(&page, ID, "1");
+        let call = in_world(&page, ID, "1", Duration::from_secs(5));
         assert!(tokio::time::timeout(Duration::from_millis(100), call).await.is_err(), "the call ended early");
         assert_eq!(sessions_of(&received, "Runtime.enable"), ["page"]);
         assert!(

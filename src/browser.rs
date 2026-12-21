@@ -74,6 +74,14 @@ pub struct Browser {
     pub extensions: Mutex<crate::extensions::State>,
     /// Profiles found without hba's extension.
     pub tab_groups: Mutex<crate::extensions::groups::Missing>,
+    /// Profiles (by directory) whose leftover `hba` groups this connection cleared.
+    pub tab_groups_swept: Mutex<std::collections::HashSet<String>>,
+    /// Serializes tab-group add/sweep/release operations across concurrent sessions.
+    pub tab_groups_gate: tokio::sync::Mutex<()>,
+    /// Serializes profile-wide permission resets and re-grants across concurrent tabs.
+    pub permissions_gate: tokio::sync::Mutex<()>,
+    /// Per-tab locks so concurrent attaches do not overwrite a live `Page`.
+    attach_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 #[derive(Deserialize)]
@@ -115,6 +123,10 @@ impl Browser {
             world,
             extensions: Mutex::default(),
             tab_groups: Mutex::default(),
+            tab_groups_swept: Mutex::default(),
+            tab_groups_gate: tokio::sync::Mutex::new(()),
+            permissions_gate: tokio::sync::Mutex::new(()),
+            attach_locks: Mutex::default(),
         });
         tokio::spawn(Self::pump(Arc::downgrade(&browser), events_rx));
         browser
@@ -142,13 +154,30 @@ impl Browser {
     }
 
     /// Takes a reloaded configuration of the same browser instance (see [`Config::same_browser`]).
-    pub fn set_config(&self, config: Arc<Config>) {
+    /// Returns `true` when domain-policy interception needs to be synced onto attached pages.
+    pub fn set_config(&self, config: Arc<Config>) -> bool {
         let humanize = config.humanize;
+        let domain_policy = config.domain_policy.clone();
         let old = std::mem::replace(&mut *self.config.lock().expect("config lock"), config);
-        if old.humanize != humanize {
+        let policy_changed = old.domain_policy != domain_policy;
+        let active_changed = old.domain_policy.is_active() != domain_policy.is_active();
+        if old.humanize != humanize || policy_changed {
             for page in self.pages() {
-                page.set_humanize(humanize);
+                if old.humanize != humanize {
+                    page.set_humanize(humanize);
+                }
+                if policy_changed {
+                    page.set_domain_policy(domain_policy.clone());
+                }
             }
+        }
+        active_changed
+    }
+
+    /// Re-applies Fetch interception rules on every attached page after domain policy toggled.
+    pub async fn sync_routes(&self) {
+        for page in self.pages() {
+            crate::routes::apply(&page).await.ok();
         }
     }
 
@@ -374,13 +403,32 @@ impl Browser {
         self.cdp.send("Target.closeTarget", json!({"targetId": target}), None).await
     }
 
-    /// The attached page for a tab target, attaching on first use.
+    /// The attached page for a tab target, attaching on first use (serialized per tab).
     pub async fn attach(&self, tab: &str) -> Result<Arc<Page>> {
         if let Some(page) = self.pages.lock().expect("pages lock").get(tab).filter(|page| page.is_live()).cloned() {
             return Ok(page);
         }
-        let page = Page::attach(self.cdp.clone(), Arc::clone(&self.world), self.config().humanize, tab).await?;
-        self.pages.lock().expect("pages lock").insert(tab.to_owned(), Arc::clone(&page));
+        let lock = {
+            let mut locks = self.attach_locks.lock().expect("attach locks");
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+            Arc::clone(locks.entry(tab.to_owned()).or_default())
+        };
+        let _guard = lock.lock().await;
+        if let Some(page) = self.pages.lock().expect("pages lock").get(tab).filter(|page| page.is_live()).cloned() {
+            return Ok(page);
+        }
+        let config = self.config();
+        let page = Page::attach(self.cdp.clone(), Arc::clone(&self.world), config.humanize, tab).await?;
+        page.set_domain_policy(config.domain_policy.clone());
+        if config.domain_policy.is_active() {
+            crate::routes::apply(&page).await.ok();
+        }
+        let displaced = self.pages.lock().expect("pages lock").insert(tab.to_owned(), Arc::clone(&page));
+        if let Some(old) = displaced
+            && old.is_live()
+        {
+            old.detach().await;
+        }
         Ok(page)
     }
 
@@ -402,13 +450,15 @@ impl Browser {
         self.pages.lock().expect("pages lock").values().cloned().collect()
     }
 
-    /// The tab target that hosts `page_target`, found by asking candidate tabs for their page.
-    pub async fn tab_of_page(&self, page_target: &str, url_hint: &str) -> Result<Option<String>> {
+    /// The tab target that hosts `page_target`, checking newly created tabs first and then
+    /// asking candidate tabs for their page.
+    pub async fn tab_of_page(&self, page_target: &str, url_hint: &str, new_tabs: &[String]) -> Result<Option<String>> {
         let attached: Vec<String> = self.pages.lock().expect("pages lock").keys().cloned().collect();
         let mut candidates: Vec<TargetInfo> =
             self.tabs().await?.into_iter().filter(|tab| !attached.contains(&tab.target_id)).collect();
-        candidates.sort_by_key(|tab| tab.url != url_hint);
-        for tab in candidates.into_iter().take(8) {
+        candidates.sort_by_key(|tab| (!new_tabs.contains(&tab.target_id), tab.url != url_hint));
+        let probe = new_tabs.len().max(8);
+        for tab in candidates.into_iter().take(probe) {
             if Page::page_target_of(&self.cdp, &tab.target_id).await?.as_deref() == Some(page_target) {
                 return Ok(Some(tab.target_id));
             }

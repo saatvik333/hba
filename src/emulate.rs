@@ -538,8 +538,7 @@ pub async fn emulate(cx: &mut Cx<'_>, args: EmulateArgs) -> Result<()> {
 /// Moves the tab from `current` to `next` and records what took effect. Groups the page
 /// session refuses keep their previous settings, and the first refusal is returned.
 async fn transition(browser: &Browser, page: &Page, current: &State, next: State) -> Result<State> {
-    let starts_location = current.geolocation.is_none() && next.geolocation.is_some();
-    let origin = if starts_location {
+    let origin = if next.geolocation.is_some() {
         Some(crate::output::web_origin(&page.url()).context(
             "location emulation allows geolocation for the page's origin, so it needs an http(s) page; `hba open URL` first",
         )?)
@@ -559,7 +558,7 @@ async fn transition(browser: &Browser, page: &Page, current: &State, next: State
             (kept, Some(error))
         }
     };
-    let permission = permit_location(browser, page, current, &kept, origin).await;
+    let permission = permit_location(browser, page, &kept, origin).await;
     *page.emulation.lock().expect("emulation lock") = kept.clone();
     match (refusal, permission) {
         (Some(error), _) | (None, Err(error)) => Err(error),
@@ -608,23 +607,18 @@ async fn apply(page: &Page, from: &State, to: &State) -> std::result::Result<(),
     }
 }
 
-/// Allows geolocation for `origin` when location emulation starts, and gives the grant up when it
-/// ends (or `hba` releases the tab).
-async fn permit_location(
-    browser: &Browser,
-    page: &Page,
-    current: &State,
-    next: &State,
-    origin: Option<String>,
-) -> Result<()> {
-    if current.geolocation.is_some() && next.geolocation.is_none() {
-        return crate::storage::end(browser, page, Holder::Location).await;
+/// Allows geolocation for `origin` when location emulation is active, and gives the grant up
+/// whenever geolocation emulation is off (even if a previous `--reset` was cancelled midway).
+async fn permit_location(browser: &Browser, page: &Page, next: &State, origin: Option<String>) -> Result<()> {
+    if next.geolocation.is_none() {
+        if page.permissions.lock().expect("permissions lock").has_holder(Holder::Location) {
+            return crate::storage::end(browser, page, Holder::Location).await;
+        }
+        return Ok(());
     }
     match origin {
-        Some(origin) if next.geolocation.is_some() => {
-            crate::storage::grant(page, &[json!({"name": "geolocation"})], &origin, Holder::Location).await
-        }
-        _ => Ok(()),
+        Some(origin) => crate::storage::grant(page, &[json!({"name": "geolocation"})], &origin, Holder::Location).await,
+        None => Ok(()),
     }
 }
 

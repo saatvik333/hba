@@ -28,6 +28,12 @@ pub struct Cli {
     /// Give up after this many seconds (default 30, at most a day)
     #[arg(long, global = true, value_name = "SECS", value_parser = positive_secs, help_heading = GLOBAL)]
     pub timeout: Option<f64>,
+    /// Skip the post-action DOM settle wait (faster multi-step flows)
+    #[arg(long, global = true, help_heading = GLOBAL)]
+    pub no_settle: bool,
+    /// Wrap untrusted page-derived output in random-nonce boundary markers
+    #[arg(long, global = true, help_heading = GLOBAL)]
+    pub boundaries: bool,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -52,6 +58,8 @@ pub enum Command {
     Snap(SnapArgs),
     /// Find elements by accessible name or text; prints matching snapshot lines
     Find(FindArgs),
+    /// Extract the page's main readable content as clean markdown-like text
+    Read(ReadArgs),
     /// Visible text of the page or an element
     Text(TextArgs),
     /// Read one property: url, title, html, inner, value, attr, count, box, style, locator
@@ -149,6 +157,64 @@ impl Command {
     pub fn is_local(&self) -> bool {
         matches!(self, Command::Daemon(_))
     }
+
+    /// Lowercase top-level command name checked against `deny_commands`.
+    pub fn policy_name(&self) -> &'static str {
+        match self {
+            Command::Open(_) => "open",
+            Command::Back => "back",
+            Command::Forward => "forward",
+            Command::Reload(_) => "reload",
+            Command::Snap(_) => "snap",
+            Command::Find(_) => "find",
+            Command::Read(_) => "read",
+            Command::Text(_) => "text",
+            Command::Get(_) => "get",
+            Command::Is(_) => "is",
+            Command::Shot(_) => "shot",
+            Command::Pdf(_) => "pdf",
+            Command::Click(_) => "click",
+            Command::Hover(_) => "hover",
+            Command::Focus(_) => "focus",
+            Command::Fill(_) => "fill",
+            Command::Type(_) => "type",
+            Command::Press(_) => "press",
+            Command::Check(_) => "check",
+            Command::Uncheck(_) => "uncheck",
+            Command::Select(_) => "select",
+            Command::Upload(_) => "upload",
+            Command::Drag(_) => "drag",
+            Command::Scroll(_) => "scroll",
+            Command::Mouse(_) => "mouse",
+            Command::Wait(_) => "wait",
+            Command::Dialog(_) => "dialog",
+            Command::Download(_) => "download",
+            Command::Js(_) => "js",
+            Command::Cdp(_) => "cdp",
+            Command::Run(_) => "run",
+            Command::Tabs(_) => "tabs",
+            Command::Tab(_) => "tab",
+            Command::Window(_) => "window",
+            Command::Profiles => "profiles",
+            Command::Status => "status",
+            Command::Close(_) => "close",
+            Command::Console(_) => "console",
+            Command::Errors(_) => "errors",
+            Command::Net(_) => "net",
+            Command::Perf(_) => "perf",
+            Command::Devtools(_) => "devtools",
+            Command::Emulate(_) => "emulate",
+            Command::Cookies(_) => "cookies",
+            Command::Storage(_) => "storage",
+            Command::State(_) => "state",
+            Command::Perms(_) => "perms",
+            Command::Ext(_) => "ext",
+            Command::Clip(_) => "clip",
+            Command::Browser(_) => "browser",
+            Command::Daemon(_) => "daemon",
+            Command::Doctor => "doctor",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Args, Serialize, Deserialize)]
@@ -198,6 +264,9 @@ pub struct SnapArgs {
     /// Only interactive elements (with their landmarks and headings)
     #[arg(short, long)]
     pub interactive: bool,
+    /// With --interactive, omit headings and structural landmarks to reduce tokens
+    #[arg(short = 'c', long, requires = "interactive")]
+    pub compact: bool,
     /// Only elements inside the viewport
     #[arg(short, long)]
     pub viewport: bool,
@@ -231,6 +300,15 @@ pub struct FindArgs {
     /// Only this ARIA role
     #[arg(long)]
     pub role: Option<String>,
+}
+
+#[derive(Debug, Clone, Args, Serialize, Deserialize)]
+pub struct ReadArgs {
+    /// Element to extract from (default: main article or body)
+    pub target: Option<String>,
+    /// Character budget
+    #[arg(long, default_value_t = 12_000)]
+    pub max: usize,
 }
 
 #[derive(Debug, Clone, Args, Serialize, Deserialize)]
@@ -310,6 +388,9 @@ pub struct ShotArgs {
     /// JPEG quality 1-100
     #[arg(long, default_value_t = 80, value_parser = clap::value_parser!(u8).range(1..=100))]
     pub quality: u8,
+    /// Compare against a baseline image and write a pixel-diff overlay
+    #[arg(long, value_name = "BASELINE")]
+    pub diff: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Args, Serialize, Deserialize)]
@@ -363,7 +444,11 @@ pub struct FillArgs {
     /// Field: ref from `hba snap` or a Playwright selector
     pub target: String,
     /// New text; `-` reads stdin
-    pub text: String,
+    #[arg(required_unless_present = "env", conflicts_with = "env")]
+    pub text: Option<String>,
+    /// Read the text from this environment variable in the client process
+    #[arg(long, value_name = "VAR")]
+    pub env: Option<String>,
     /// Press Enter after filling
     #[arg(long)]
     pub submit: bool,
@@ -375,7 +460,11 @@ pub struct FillArgs {
 #[derive(Debug, Clone, Args, Serialize, Deserialize)]
 pub struct TypeArgs {
     /// Text to type; `-` reads stdin
-    pub text: String,
+    #[arg(required_unless_present = "env", conflicts_with = "env")]
+    pub text: Option<String>,
+    /// Read the text from this environment variable in the client process
+    #[arg(long, value_name = "VAR")]
+    pub env: Option<String>,
     /// Focus this element first
     #[arg(short, long, value_name = "TARGET")]
     pub into: Option<String>,
@@ -432,6 +521,7 @@ pub struct ScrollArgs {
     #[arg(value_enum, default_value_t = ScrollDirection::Down)]
     pub direction: ScrollDirection,
     /// Pixels (default: most of a screen)
+    #[arg(value_parser = parse_finite_f64)]
     pub amount: Option<f64>,
     /// Scroll inside this element, or bring it into view with --into-view
     #[arg(short, long, value_name = "TARGET")]
@@ -457,14 +547,16 @@ pub struct MouseArgs {
     #[arg(value_enum)]
     pub action: MouseAction,
     /// Viewport X in CSS pixels
+    #[arg(value_parser = parse_finite_f64)]
     pub x: f64,
     /// Viewport Y in CSS pixels
+    #[arg(value_parser = parse_finite_f64)]
     pub y: f64,
     /// Button for down, up and click
     #[arg(long, value_enum, default_value_t = MouseButton::Left)]
     pub button: MouseButton,
     /// Vertical wheel delta in pixels for `wheel` (positive scrolls down)
-    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true, value_parser = parse_finite_f64)]
     pub delta: f64,
 }
 
@@ -527,7 +619,7 @@ pub struct JsArgs {
     /// Expression or statements; `-` reads stdin
     pub code: String,
     /// Run in this frame (an iframe ref or selector)
-    #[arg(long, value_name = "TARGET")]
+    #[arg(long, value_name = "TARGET", conflicts_with = "world")]
     pub frame: Option<String>,
     /// Run in an extension's content-script world on this page (extension id or name)
     #[arg(long, value_name = "EXTENSION")]
@@ -593,7 +685,7 @@ pub enum TabOp {
         /// Tab number (default: the current tab)
         id: Option<String>,
     },
-    /// Stop controlling an adopted tab; it stays open
+    /// Stop controlling a tab and hand it to the user; it stays open, out of the `hba` group
     Release {
         /// Tab number (default: the current tab)
         id: Option<String>,
@@ -629,6 +721,9 @@ pub struct CloseArgs {
     /// Close every session of this daemon
     #[arg(long)]
     pub all: bool,
+    /// Leave the session's own tabs open for the user instead of closing them
+    #[arg(long)]
+    pub keep: bool,
 }
 
 #[derive(Debug, Clone, Args, Serialize, Deserialize)]
@@ -796,7 +891,8 @@ pub enum PerfOp {
 
 #[derive(Debug, Clone, Args, Serialize, Deserialize)]
 pub struct DevtoolsArgs {
-    /// Panel to open: elements, console, network, sources, resources, timeline, lighthouse, security
+    /// Panel to open: elements, console, network, sources, resources, application, timeline,
+    /// performance, memory, heap-profiler, recorder, lighthouse, security
     pub panel: Option<String>,
 }
 
@@ -809,7 +905,7 @@ pub struct EmulateArgs {
     #[arg(long, value_parser = parse_size, value_name = "WIDTHxHEIGHT")]
     pub viewport: Option<(u32, u32)>,
     /// Device pixel ratio
-    #[arg(long)]
+    #[arg(long, value_parser = parse_positive_f64)]
     pub dpr: Option<f64>,
     /// Mobile layout and touch
     #[arg(long)]
@@ -839,7 +935,7 @@ pub struct EmulateArgs {
     #[arg(long, value_enum)]
     pub network: Option<NetworkPreset>,
     /// CPU slowdown factor (1 = none)
-    #[arg(long)]
+    #[arg(long, value_parser = parse_cpu_factor)]
     pub cpu: Option<f64>,
     /// List device presets
     #[arg(long)]
@@ -903,7 +999,7 @@ pub enum CookiesOp {
         #[arg(long)]
         same_site: Option<String>,
         /// Expiry as Unix seconds (default: session cookie)
-        #[arg(long)]
+        #[arg(long, value_parser = parse_finite_f64)]
         expires: Option<f64>,
     },
     /// Delete cookies with this name for the page's origin or --url
@@ -1137,6 +1233,27 @@ fn positive_secs(value: &str) -> Result<f64, String> {
     }
 }
 
+fn parse_finite_f64(value: &str) -> Result<f64, String> {
+    match value.parse::<f64>() {
+        Ok(number) if number.is_finite() => Ok(number),
+        _ => Err("expected a finite number".into()),
+    }
+}
+
+fn parse_positive_f64(value: &str) -> Result<f64, String> {
+    match value.parse::<f64>() {
+        Ok(number) if number.is_finite() && number > 0.0 => Ok(number),
+        _ => Err("expected a positive finite number".into()),
+    }
+}
+
+fn parse_cpu_factor(value: &str) -> Result<f64, String> {
+    match value.parse::<f64>() {
+        Ok(number) if number.is_finite() && number >= 1.0 => Ok(number),
+        _ => Err("expected a finite number >= 1".into()),
+    }
+}
+
 fn parse_point(value: &str) -> Result<(f64, f64), String> {
     let (x, y) = value.split_once(',').ok_or("expected X,Y")?;
     let parse = |part: &str| part.trim().parse::<f64>().ok().filter(|n| n.is_finite());
@@ -1187,5 +1304,34 @@ mod tests {
         for bad in ["0", "-1", "NaN", "inf", "soon", "86401", "1e20"] {
             assert!(positive_secs(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn non_finite_and_conflicting_flags_are_rejected() {
+        for bad in [
+            vec!["hba", "scroll", "down", "NaN"],
+            vec!["hba", "mouse", "move", "inf", "10"],
+            vec!["hba", "mouse", "wheel", "1", "2", "--delta", "NaN"],
+            vec!["hba", "emulate", "--dpr", "0"],
+            vec!["hba", "emulate", "--cpu", "0.5"],
+            vec!["hba", "cookies", "set", "a", "b", "--expires", "inf"],
+            vec!["hba", "js", "1", "--world", "ext", "--frame", "f1"],
+            vec!["hba", "fill", "e1", "hi", "--env", "SECRET"],
+            vec!["hba", "type", "hi", "--env", "SECRET"],
+            vec!["hba", "snap", "-c"],
+        ] {
+            assert!(Cli::try_parse_from(bad.clone()).is_err(), "expected error for {bad:?}");
+        }
+        assert!(Cli::try_parse_from(["hba", "fill", "e1", "--env", "SECRET"]).is_ok());
+        assert!(Cli::try_parse_from(["hba", "type", "--env", "SECRET"]).is_ok());
+        assert!(Cli::try_parse_from(["hba", "snap", "-i", "-c"]).is_ok());
+    }
+
+    #[test]
+    fn policy_names_match_known_commands() {
+        for cmd in [Command::Back, Command::Forward, Command::Profiles, Command::Status, Command::Doctor] {
+            assert!(crate::policy::KNOWN_COMMANDS.contains(&cmd.policy_name()));
+        }
+        assert_eq!(Cli::try_parse_from(["hba", "read"]).unwrap().command.policy_name(), "read");
     }
 }

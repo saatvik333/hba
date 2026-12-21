@@ -21,15 +21,16 @@ pub async fn js(cx: &mut Cx<'_>, args: JsArgs) -> Result<()> {
             .content_frame(&element.world, &element.object)
             .await?
             .with_context(|| format!("{frame} is not an iframe"))?;
-        page.evaluate_in_frame(&frame_id, &args.code).await?
+        page.evaluate_in_frame(&frame_id, &args.code, cx.timeout).await?
     } else {
-        page.evaluate(&args.code, true).await?
+        page.evaluate_within(&args.code, true, cx.timeout).await?
     };
     if cx.json {
         let text = serde_json::to_string(&value)?;
         cx.say(text);
     } else {
-        cx.say(crate::output::render_value(&value, args.max));
+        let rendered = crate::output::render_value(&value, args.max);
+        cx.say_untrusted(&rendered, &page.url());
     }
     Ok(())
 }
@@ -41,11 +42,11 @@ pub async fn cdp(cx: &mut Cx<'_>, args: CdpArgs) -> Result<()> {
     };
     let result = if args.browser {
         let browser = cx.browser().await?;
-        browser.cdp.raw(&args.method, &params, None).await?
+        browser.cdp.raw_within(&args.method, &params, None, cx.timeout).await?
     } else {
         let page = cx.page_with_dialog().await?;
         let session = page.session()?;
-        page.cdp.raw(&args.method, &params, Some(&session)).await?
+        page.cdp.raw_within(&args.method, &params, Some(&session), cx.timeout).await?
     };
     let text = cdp_text(result.get())?;
     crate::inspect::emit_budgeted(cx, &text, CDP_BUDGET, "cdp", "json", "the full result is in the file")
@@ -69,9 +70,12 @@ pub async fn run(cx: &mut Cx<'_>, args: RunArgs) -> Result<()> {
         if let Err(error) = Box::pin(crate::commands::run(cx, command)).await {
             failures += 1;
             cx.say(format!("error: {error:#}"));
+            cx.release();
             if !args.keep_going {
                 anyhow::bail!("stopped at line {} of {total}", index + 1);
             }
+        } else {
+            cx.release();
         }
     }
     if failures > 0 {

@@ -95,6 +95,12 @@ impl Profiles {
     /// Resolves an alias, display name, directory, or unambiguous case-insensitive part of a name.
     pub fn resolve(&self, query: &str, aliases: &BTreeMap<String, String>) -> Result<&Profile> {
         let query = query.trim();
+        if query.is_empty() {
+            bail!(
+                "profile name is empty; profiles: {}",
+                self.list.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")
+            );
+        }
         let wanted = aliases
             .iter()
             .find(|(alias, _)| alias.eq_ignore_ascii_case(query))

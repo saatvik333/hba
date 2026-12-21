@@ -19,7 +19,7 @@ user only where a step says so. Tell the user what you did at the end.
 ## 2. Install
 
 ```sh
-src="${XDG_DATA_HOME:-$HOME/.local/share}/hba"
+src="${XDG_DATA_HOME:-$HOME/.local/share}/hba-src"
 if [ -d "$src/.git" ]; then git -C "$src" pull --ff-only; else git clone https://github.com/saatvik333/hba "$src"; fi
 cargo install --path "$src" --locked
 hba --version

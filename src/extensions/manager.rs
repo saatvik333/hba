@@ -119,7 +119,8 @@ pub struct Manager<'a> {
 
 impl<'a> Manager<'a> {
     pub async fn open(debugger: &Debugger<'a>) -> Result<Self> {
-        let helper = Helper::open(debugger, "chrome://extensions/").await.context("opening chrome://extensions")?;
+        let url = format!("{}://extensions/", debugger.browser.config().browser.scheme());
+        let helper = Helper::open(debugger, &url).await.with_context(|| format!("opening {url}"))?;
         Ok(Self { browser: debugger.browser, helper })
     }
 

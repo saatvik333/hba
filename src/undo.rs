@@ -5,8 +5,38 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
+use std::time::Duration;
+
+use tokio::task::JoinHandle;
 
 type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+tokio::task_local! {
+    /// Collects undo tasks spawned by a running command so they finish before its session lock drops.
+    static SCOPE: Mutex<Vec<JoinHandle<()>>>;
+}
+
+/// Runs `future` and waits (bounded) for any [`Undo`] tasks spawned while it ran or was dropped.
+pub async fn scope<F: Future>(future: F) -> F::Output {
+    SCOPE
+        .scope(Mutex::new(Vec::new()), async {
+            let output = future.await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), drain()).await;
+            output
+        })
+        .await
+}
+
+async fn drain() {
+    loop {
+        let handles: Vec<JoinHandle<()>> =
+            SCOPE.try_with(|list| std::mem::take(&mut *list.lock().expect("undo scope lock"))).unwrap_or_default();
+        if handles.is_empty() {
+            return;
+        }
+        let _ = futures_util::future::join_all(handles).await;
+    }
+}
 
 /// Runs its undo when dropped, as a task on the current runtime, unless [`Undo::finish`] or
 /// [`Undo::disarm`] consumed it first.
@@ -41,21 +71,26 @@ impl Undo {
     }
 }
 
+/// Tracks a spawned cleanup task in the enclosing [`scope`], if any.
+pub(crate) fn track(handle: JoinHandle<()>) {
+    let _ = SCOPE.try_with(|list| list.lock().expect("undo scope lock").push(handle));
+}
+
 impl Drop for Undo {
     fn drop(&mut self) {
         if let Some(undo) = self.take()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
-            runtime.spawn(undo);
+            track(runtime.spawn(undo));
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Undo;
+    use super::{Undo, scope};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     fn counting(runs: &Arc<AtomicU32>) -> Undo {
         let runs = Arc::clone(runs);
@@ -84,5 +119,20 @@ mod tests {
         counting(&runs).disarm();
         tokio::task::yield_now().await;
         assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn scope_waits_for_cancelled_undo_before_returning() {
+        let done = Arc::new(AtomicBool::new(false));
+        let done_undo = Arc::clone(&done);
+        scope(async move {
+            let _guard = Undo::new(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                done_undo.store(true, Ordering::SeqCst);
+            });
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(5), std::future::pending::<()>()).await;
+        })
+        .await;
+        assert!(done.load(Ordering::SeqCst));
     }
 }

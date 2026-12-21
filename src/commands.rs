@@ -6,6 +6,13 @@ use crate::cli::Command;
 use crate::daemon::Cx;
 
 pub async fn run(cx: &mut Cx<'_>, command: Command) -> Result<()> {
+    let name = command.policy_name();
+    if !command.is_local()
+        && let Ok(config) = cx.config()
+        && config.deny_commands.iter().any(|denied| denied == name)
+    {
+        anyhow::bail!("command {name:?} is disabled by deny_commands");
+    }
     match command {
         Command::Open(args) => crate::nav::open(cx, args).await,
         Command::Back => crate::nav::history(cx, -1).await,
@@ -13,6 +20,7 @@ pub async fn run(cx: &mut Cx<'_>, command: Command) -> Result<()> {
         Command::Reload(args) => crate::nav::reload(cx, args).await,
         Command::Snap(args) => crate::inspect::snap(cx, args).await,
         Command::Find(args) => crate::inspect::find(cx, args).await,
+        Command::Read(args) => crate::inspect::read(cx, args).await,
         Command::Text(args) => crate::inspect::text(cx, args).await,
         Command::Get(args) => crate::inspect::get(cx, args).await,
         Command::Is(args) => crate::inspect::is(cx, args).await,

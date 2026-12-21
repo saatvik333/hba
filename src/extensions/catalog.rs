@@ -132,8 +132,12 @@ fn message_key(text: &str) -> Option<&str> {
 
 /// A message from `_locales/<locale>/messages.json`: the locale Helium chose, else the default.
 fn localized(dir: &Path, manifest: &Value, key: &str) -> Option<String> {
-    let mut locales =
-        ["current_locale", "default_locale"].into_iter().filter_map(|field| manifest.get(field)?.as_str());
+    let mut locales = ["current_locale", "default_locale"]
+        .into_iter()
+        .filter_map(|field| manifest.get(field)?.as_str())
+        .filter(|locale| {
+            !locale.is_empty() && locale.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        });
     locales.find_map(|locale| {
         let text = fs::read(dir.join("_locales").join(locale).join("messages.json")).ok()?;
         let messages: Map<String, Value> = serde_json::from_slice(&text).ok()?;
@@ -163,13 +167,14 @@ impl Extension {
         origin(&self.id)
     }
 
-    /// The URL of `page` (relative to the extension root, or already a full URL).
+    /// The URL of `page` (relative to the extension root, or already under the extension's origin).
     pub fn url(&self, page: &str) -> String {
-        if page.contains("://") {
+        let origin = self.origin();
+        if page.starts_with(&origin) {
             return page.to_owned();
         }
         let path = page.trim_start_matches("./").trim_start_matches('/');
-        format!("{}{path}", self.origin())
+        format!("{origin}{path}")
     }
 }
 
@@ -565,7 +570,11 @@ mod tests {
         assert_eq!(fixture.url("popup.html"), format!("chrome-extension://{UNPACKED}/popup.html"));
         assert_eq!(fixture.url("/pages/a.html?x=1"), format!("chrome-extension://{UNPACKED}/pages/a.html?x=1"));
         assert_eq!(fixture.url("./b.html"), format!("chrome-extension://{UNPACKED}/b.html"));
-        assert_eq!(fixture.url("chrome-extension://other/c.html"), "chrome-extension://other/c.html");
+        assert_eq!(
+            fixture.url(&format!("chrome-extension://{UNPACKED}/c.html")),
+            format!("chrome-extension://{UNPACKED}/c.html")
+        );
+        assert!(fixture.url("chrome-extension://other/c.html").starts_with(&fixture.origin()));
         assert!(is_id(UNPACKED) && !is_id("uBlock") && !is_id(&"z".repeat(32)));
     }
 }

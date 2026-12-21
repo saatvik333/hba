@@ -52,7 +52,7 @@ fn usage(message: String) -> anyhow::Error {
 fn run(cli: Cli) -> Result<u8> {
     let mut stdin = StdinOnce::default();
     let mut command = cli.command;
-    resolve_stdin(&mut command, &mut stdin)?;
+    resolve_inputs(&mut command, &mut stdin)?;
     if let Command::Run(args) = &mut command {
         load_script(args, &mut stdin)?;
     }
@@ -67,6 +67,8 @@ fn run(cli: Cli) -> Result<u8> {
         tab: cli.tab,
         json: cli.json,
         timeout_secs: cli.timeout,
+        no_settle: cli.no_settle,
+        boundaries: cli.boundaries,
         command,
     };
     let runtime = ipc::runtime_dir().context("creating the runtime directory")?;
@@ -213,10 +215,24 @@ impl StdinOnce {
     }
 }
 
-fn resolve_stdin(command: &mut Command, stdin: &mut StdinOnce) -> Result<()> {
+fn resolve_env(text: &mut Option<String>, var: &mut Option<String>) -> Result<()> {
+    if let Some(name) = var.take() {
+        let value = env::var(&name).with_context(|| format!("reading environment variable {name}"))?;
+        *text = Some(value);
+    }
+    Ok(())
+}
+
+fn resolve_inputs(command: &mut Command, stdin: &mut StdinOnce) -> Result<()> {
     match command {
-        Command::Fill(args) => stdin.fill(&mut args.text),
-        Command::Type(args) => stdin.fill(&mut args.text),
+        Command::Fill(args) => {
+            resolve_env(&mut args.text, &mut args.env)?;
+            args.text.as_mut().map_or(Ok(()), |text| stdin.fill(text))
+        }
+        Command::Type(args) => {
+            resolve_env(&mut args.text, &mut args.env)?;
+            args.text.as_mut().map_or(Ok(()), |text| stdin.fill(text))
+        }
         Command::Js(args) => stdin.fill(&mut args.code),
         Command::Clip(args) => args.text.as_mut().map_or(Ok(()), |text| stdin.fill(text)),
         Command::Cdp(args) => args.params.as_mut().map_or(Ok(()), |params| stdin.fill(params)),
@@ -246,12 +262,12 @@ fn load_script(args: &mut RunArgs, stdin: &mut StdinOnce) -> Result<()> {
         let found =
             Cli::command().try_get_matches_from(std::iter::once("hba".to_owned()).chain(words)).map_err(clap_error)?;
         // Global options would be ignored; values from the environment are the `run` command's own.
-        if ["session", "profile", "tab", "json", "timeout"]
+        if ["session", "profile", "tab", "json", "timeout", "no_settle", "boundaries"]
             .iter()
             .any(|id| found.value_source(id) == Some(ValueSource::CommandLine))
         {
             return Err(usage(format!(
-                "line {number}: put -s/-p/-T/--json/--timeout on the `hba run` command, not on script lines"
+                "line {number}: put global options (-s/-p/-T/--json/--timeout/--no-settle/--boundaries) on the `hba run` command, not on script lines"
             )));
         }
         let mut command = Cli::from_arg_matches(&found).map_err(clap_error)?.command;
@@ -259,8 +275,7 @@ fn load_script(args: &mut RunArgs, stdin: &mut StdinOnce) -> Result<()> {
             return Err(usage(format!("line {number}: scripts cannot nest `run`")));
         }
         let mut no_stdin = StdinOnce { used: true };
-        resolve_stdin(&mut command, &mut no_stdin)
-            .map_err(|_| usage(format!("line {number}: `-` cannot read stdin inside a script")))?;
+        resolve_inputs(&mut command, &mut no_stdin).map_err(|error| usage(format!("line {number}: {error:#}")))?;
         args.commands.push((line.to_owned(), command));
     }
     if args.commands.is_empty() {

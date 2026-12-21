@@ -261,10 +261,20 @@ pub async fn shot(cx: &mut Cx<'_>, args: ShotArgs) -> Result<()> {
     if args.full && args.element.is_some() {
         bail!("--full and --element exclude each other; pick one");
     }
-    let format = format_for(args.path.as_deref(), args.png)?;
+    let format = format_for(args.path.as_deref(), args.png || args.diff.is_some())?;
     let path = match &args.path {
         Some(path) => cx.path(path),
-        None => cx.artifact("shot", format.extension())?,
+        None => cx.artifact(if args.diff.is_some() { "diff" } else { "shot" }, format.extension())?,
+    };
+    let baseline = match &args.diff {
+        Some(baseline_path) => {
+            let resolved = cx.path(baseline_path);
+            let bytes = std::fs::read(&resolved).with_context(|| format!("reading baseline {}", resolved.display()))?;
+            let mime = image_mime(&bytes)
+                .with_context(|| format!("{} is not a PNG, JPEG or WebP image", resolved.display()))?;
+            Some((resolved, bytes, mime))
+        }
+        None => None,
     };
     let page = cx.page().await?;
     let element = match &args.element {
@@ -292,27 +302,161 @@ pub async fn shot(cx: &mut Cx<'_>, args: ShotArgs) -> Result<()> {
         browser_pid,
         labels: &labels,
     };
-    let (bytes, labelled) = take(&page, &request).await?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    }
-    std::fs::write(&path, &bytes).with_context(|| format!("writing {}", path.display()))?;
+    let (captured_bytes, labelled) = take(&page, &request).await?;
+    let (bytes, diff_stats) = match baseline {
+        Some((baseline_path, baseline_bytes, baseline_mime)) => {
+            let world = page.main_world().await?;
+            let diff =
+                diff_images(&page, &world, &baseline_bytes, baseline_mime, &captured_bytes, format, args.quality)
+                    .await?;
+            (diff.bytes, Some((baseline_path, diff.changed, diff.total)))
+        }
+        None => (captured_bytes, None),
+    };
+    crate::output::write_private(&path, &bytes)?;
     let (width, height) = image_size(&bytes).unwrap_or_default();
+    if cx.json {
+        let mut value = json!({
+            "path": path,
+            "width": width,
+            "height": height,
+            "bytes": bytes.len(),
+        });
+        if args.annotate {
+            value["labelled"] = json!(labelled);
+        }
+        if let Some((baseline_path, changed, total)) = diff_stats {
+            let percent = if total == 0 { 0.0 } else { (changed as f64) * 100.0 / (total as f64) };
+            value["baseline"] = json!(baseline_path);
+            value["changed"] = json!(changed);
+            value["total"] = json!(total);
+            value["percent"] = json!(percent);
+            value["identical"] = json!(changed == 0);
+        }
+        cx.say(serde_json::to_string(&value)?);
+        return Ok(());
+    }
     cx.say(format!("{} ({width}x{height}, {})", path.display(), crate::output::bytes(bytes.len() as u64)));
     if args.annotate {
         cx.say(format!("{labelled} elements labelled with their refs"));
     }
+    if let Some((_, changed, total)) = diff_stats {
+        if changed == 0 {
+            cx.say("identical (0% changed)");
+        } else {
+            let percent = (changed as f64) * 100.0 / (total.max(1) as f64);
+            cx.say(format!("{percent:.2}% changed ({changed}/{total} px)"));
+        }
+    }
     Ok(())
 }
+
+/// MIME type of a PNG, JPEG or WebP image from its magic bytes.
+fn image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8]) {
+        Some("image/jpeg")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+struct DiffOutput {
+    bytes: Vec<u8>,
+    changed: u64,
+    total: u64,
+}
+
+async fn diff_images(
+    page: &Page,
+    world: &World,
+    baseline: &[u8],
+    baseline_mime: &str,
+    current: &[u8],
+    format: Format,
+    quality: u8,
+) -> Result<DiffOutput> {
+    let engine = base64::engine::general_purpose::STANDARD;
+    let current_mime = image_mime(current).unwrap_or("image/png");
+    let options = json!({
+        "baseMime": baseline_mime,
+        "currMime": current_mime,
+        "type": format!("image/{}", format.name()),
+        "quality": f64::from(quality) / 100.0,
+        "threshold": 12,
+    });
+    let value = page
+        .call(
+            world,
+            DIFF_RENDER,
+            &[
+                Arg::Value(Value::String(engine.encode(baseline))),
+                Arg::Value(Value::String(engine.encode(current))),
+                Arg::Value(options),
+            ],
+        )
+        .await
+        .context("computing image diff")?;
+    let image = value["image"].as_str().context("diff renderer returned no image")?;
+    let changed = value["changed"].as_u64().unwrap_or(0);
+    let total = value["total"].as_u64().unwrap_or(0);
+    Ok(DiffOutput { bytes: decode(image)?, changed, total })
+}
+
+const DIFF_RENDER: &str = "async function(baseB64, currB64, o) { \
+    const load = async (b64, mime) => { \
+      const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0)); \
+      return createImageBitmap(new Blob([bytes], {type: mime})); \
+    }; \
+    const [base, curr] = await Promise.all([load(baseB64, o.baseMime), load(currB64, o.currMime)]); \
+    const w = Math.max(base.width, curr.width), h = Math.max(base.height, curr.height); \
+    const bCan = new OffscreenCanvas(w, h), bg = bCan.getContext('2d'); \
+    const cCan = new OffscreenCanvas(w, h), cg = cCan.getContext('2d'); \
+    bg.drawImage(base, 0, 0); cg.drawImage(curr, 0, 0); \
+    const bd = bg.getImageData(0, 0, w, h).data, cd = cg.getImageData(0, 0, w, h).data; \
+    const outCan = new OffscreenCanvas(w, h), og = outCan.getContext('2d'); \
+    const out = og.createImageData(w, h), od = out.data; \
+    const bw = base.width, bh = base.height, cw = curr.width, ch = curr.height, thr = o.threshold; \
+    let changed = 0; \
+    for (let y = 0; y < h; y++) { \
+      const inB = y < bh, inC = y < ch; \
+      for (let x = 0; x < w; x++) { \
+        const i = (y * w + x) * 4; \
+        const outside = !(inB && x < bw) || !(inC && x < cw); \
+        const dr = Math.abs(bd[i] - cd[i]), dg = Math.abs(bd[i+1] - cd[i+1]); \
+        const db = Math.abs(bd[i+2] - cd[i+2]), da = Math.abs(bd[i+3] - cd[i+3]); \
+        if (outside || Math.max(dr, dg, db, da) > thr) { \
+          changed++; \
+          od[i]   = Math.round(225 * 0.85 + cd[i] * 0.15); \
+          od[i+1] = Math.round(29 * 0.85 + cd[i+1] * 0.15); \
+          od[i+2] = Math.round(72 * 0.85 + cd[i+2] * 0.15); \
+          od[i+3] = 255; \
+        } else { \
+          od[i]   = Math.round(bd[i] * 0.35 + 16); \
+          od[i+1] = Math.round(bd[i+1] * 0.35 + 16); \
+          od[i+2] = Math.round(bd[i+2] * 0.35 + 16); \
+          od[i+3] = 255; \
+        } \
+      } \
+    } \
+    og.putImageData(out, 0, 0); \
+    const blob = await outCan.convertToBlob({type: o.type, quality: o.quality}); \
+    const bytes = new Uint8Array(await blob.arrayBuffer()); \
+    let binary = ''; \
+    for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000)); \
+    return {image: btoa(binary), width: w, height: h, changed, total: w * h}; }";
 
 /// Captures the viewport, the full page or one element with the request's labels drawn on;
 /// returns the image and how many labels it shows.
 async fn take(page: &Page, request: &Request<'_>) -> Result<(Vec<u8>, usize)> {
-    fresh_frame(page).await?;
+    let doc_hidden = fresh_frame(page).await?;
     let session = page.session()?;
     let world = page.main_world().await?;
     let (metrics, view) = tokio::join!(
-        page.cdp.call::<LayoutMetrics>("Page.getLayoutMetrics", json!({}), Some(&session)),
+        page.guarded(page.cdp.call::<LayoutMetrics>("Page.getLayoutMetrics", json!({}), Some(&session))),
         page.call(
             &world,
             "function() { const w = this.window; return [w.innerWidth, w.innerHeight, w.devicePixelRatio]; }",
@@ -354,7 +498,7 @@ async fn take(page: &Page, request: &Request<'_>) -> Result<(Vec<u8>, usize)> {
         // Whether this tab's window is drawn is not known (several Helium windows, or no niri),
         // and a capture beyond the viewport would wait the whole timeout for a surface that is
         // not drawn, so a viewport capture checks first.
-        surface(page, &session, &glance(), ASK_AGAIN, SURFACE_WAIT).await.context(NOT_SHOWN)?;
+        surface(page, &session, &glance(), ASK_AGAIN, SURFACE_WAIT, doc_hidden).await.context(NOT_SHOWN)?;
     }
     let annotate = !request.labels.is_empty();
     let wanted = Rect { x: clip.x - visual.page_x, y: clip.y - visual.page_y, width: clip.width, height: clip.height };
@@ -384,7 +528,7 @@ async fn take(page: &Page, request: &Request<'_>) -> Result<(Vec<u8>, usize)> {
             None
         } else {
             let plain = json!({"format": "png", "optimizeForSpeed": true});
-            let raw = surface(page, &session, &plain, ASK_AGAIN, SURFACE_WAIT).await.ok();
+            let raw = surface(page, &session, &plain, ASK_AGAIN, SURFACE_WAIT, doc_hidden).await.ok();
             // With device metrics emulated, Chromium still resizes the view for any capture.
             if page.emulation.lock().expect("emulation lock").emulates_metrics() {
                 relayout(page, &world, &size).await;
@@ -428,7 +572,7 @@ async fn capture_beyond(
             relayout(&page, &world, &size).await;
         }
     });
-    let raw = surface(page, session, params, BEYOND_AGAIN, timeout).await;
+    let raw = surface(page, session, params, BEYOND_AGAIN, timeout, false).await;
     // The view is put back to its size before it is laid out again at that size.
     if raw.is_err() {
         restore.finish().await;
@@ -495,18 +639,37 @@ fn png_size(data: &str) -> Option<(u32, u32)> {
 const VIEW_SIZE: &str = "function() { return [this.window.innerWidth, this.window.innerHeight]; }";
 
 /// A surface capture. A tab that was not drawing may hold the request until another capture
-/// arrives, so while it is unanswered a plain capture of the view goes out every `again`. Asking
-/// for the same capture again would not do: Chromium restores each clipped capture's temporary
-/// settings when it ends, so the later one would put back the earlier one's (hidden scrollbars,
-/// an emulated view size). A capture without clip changes and restores nothing.
-async fn surface(page: &Page, session: &str, params: &Value, again: Duration, wait: Duration) -> Result<Box<RawValue>> {
-    let capture = page.cdp.raw_within("Page.captureScreenshot", params, Some(session), wait);
+/// arrives, so while it is unanswered a plain capture of the view goes out every `again` (or
+/// sooner on a hidden background tab when `wake_early` is true). Asking for the same capture
+/// again would not do: Chromium restores each clipped capture's temporary settings when it ends,
+/// so the later one would put back the earlier one's (hidden scrollbars, an emulated view size).
+/// A capture without clip changes and restores nothing.
+async fn surface(
+    page: &Page,
+    session: &str,
+    params: &Value,
+    again: Duration,
+    wait: Duration,
+    wake_early: bool,
+) -> Result<Box<RawValue>> {
+    let capture = page.guarded(page.cdp.raw_within("Page.captureScreenshot", params, Some(session), wait));
     tokio::pin!(capture);
     let wake = glance();
+    let mut step = 0_u8;
     loop {
+        let pause = if wake_early {
+            match step {
+                0 => Duration::from_millis(80),
+                1 => Duration::from_millis(250),
+                _ => again,
+            }
+        } else {
+            again
+        };
         tokio::select! {
             answer = &mut capture => return answer,
-            () = tokio::time::sleep(again) => {
+            () = tokio::time::sleep(pause) => {
+                step = step.saturating_add(1);
                 // Only sent; its image is not wanted.
                 drop(page.cdp.start("Page.captureScreenshot", &wake, Some(session), wait));
             }
@@ -597,7 +760,7 @@ async fn grab_view(
     let mut grabs = futures_util::stream::FuturesUnordered::new();
     let mut failure: Option<anyhow::Error> = None;
     loop {
-        grabs.push(page.cdp.raw_within("Page.captureScreenshot", &params, Some(session), timeout));
+        grabs.push(page.guarded(page.cdp.raw_within("Page.captureScreenshot", &params, Some(session), timeout)));
         let again = tokio::time::sleep_until((tokio::time::Instant::now() + GRAB_AGAIN).min(deadline));
         tokio::pin!(again);
         loop {
@@ -658,20 +821,23 @@ async fn element_clip(page: &Page, element: &Element, layout: &Viewport, ratio: 
 }
 
 /// Waits up to [`FRAME_WAIT`] for the page to paint, so the capture shows the current DOM.
-async fn fresh_frame(page: &Page) -> Result<()> {
+/// Returns `true` when the document reports `hidden` (skipping the wasted `rAF` wait).
+async fn fresh_frame(page: &Page) -> Result<bool> {
     let world = page.main_world().await?;
     // The page-side timer ends the call even when no frame comes; the outer timeout covers
     // timers that a background tab throttles.
     let wait = [Arg::Value(json!(FRAME_WAIT.as_millis()))];
     let painted = page.call(
         &world,
-        "function(wait) { const w = this.window; \
-           return new Promise(resolve => { w.requestAnimationFrame(() => resolve(true)); w.setTimeout(() => resolve(false), wait); }); }",
+        "function(wait) { const d = this.document, w = this.window; \
+           if (d && d.hidden) return 'hidden'; \
+           return new Promise(resolve => { w.requestAnimationFrame(() => resolve('painted')); w.setTimeout(() => resolve('timeout'), wait); }); }",
         &wait,
     );
     match tokio::time::timeout(FRAME_WAIT + Duration::from_millis(200), painted).await {
-        Ok(result) => result.map(drop),
-        Err(_) => Ok(()),
+        Ok(Ok(value)) => Ok(value.as_str() == Some("hidden")),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Ok(false),
     }
 }
 
@@ -751,8 +917,10 @@ pub async fn pdf(cx: &mut Cx<'_>, args: PdfArgs) -> Result<()> {
 /// there is a PDF to put in it; returns the bytes written.
 async fn print(page: Arc<Page>, params: Value, path: PathBuf, timeout: Duration) -> Result<u64> {
     let session = page.session()?;
-    let printed =
-        page.cdp.raw_within("Page.printToPDF", &params, Some(&session), timeout).await.context("printing to PDF")?;
+    let printed = page
+        .guarded(page.cdp.raw_within("Page.printToPDF", &params, Some(&session), timeout))
+        .await
+        .context("printing to PDF")?;
     let printed: Printed = serde_json::from_str(printed.get()).context("the browser returned no PDF stream")?;
     let file = match crate::output::create(&path) {
         Ok(file) => file,

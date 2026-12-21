@@ -167,8 +167,12 @@ impl Page {
     /// Evaluates page JavaScript in the main world and returns its value, as [`evaluate_on`] does,
     /// failing fast when a dialog blocks the page; a navigation meanwhile is a retryable error.
     pub async fn evaluate(&self, expression: &str, user_gesture: bool) -> Result<Value> {
+        self.evaluate_within(expression, user_gesture, crate::cdp::CALL_TIMEOUT).await
+    }
+
+    /// Like [`Page::evaluate`], bounded by `timeout`.
+    pub async fn evaluate_within(&self, expression: &str, user_gesture: bool, timeout: Duration) -> Result<Value> {
         let session = self.session()?;
-        let timeout = crate::cdp::CALL_TIMEOUT;
         self.guarded(evaluate_on(&self.cdp, &session, None, expression, user_gesture, timeout)).await.map_err(navigated)
     }
 
@@ -178,7 +182,7 @@ impl Page {
     /// world has no context id to evaluate in; the code runs as a function on the document
     /// instead. An expression gives its value; statements run as the function's body, where
     /// `return` gives one.
-    pub async fn evaluate_in_frame(&self, frame: &str, code: &str) -> Result<Value> {
+    pub async fn evaluate_in_frame(&self, frame: &str, code: &str, timeout: Duration) -> Result<Value> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Described {
@@ -212,10 +216,14 @@ impl Page {
         for form in frame_functions(code) {
             let params = json!({"objectId": object, "functionDeclaration": form, "returnByValue": false,
                                 "awaitPromise": false, "userGesture": true, "objectGroup": "hba"});
+            let raw = self
+                .guarded(self.cdp.raw_within("Runtime.callFunctionOn", params, Some(&world.session), timeout))
+                .await
+                .map_err(navigated)?;
             let evaluated: Evaluated =
-                self.renderer_call("Runtime.callFunctionOn", params, &world.session).await.map_err(navigated)?;
+                serde_json::from_str(raw.get()).context("decoding the Runtime.callFunctionOn result")?;
             let Some(details) = evaluated.exception_details else {
-                let value = value_of(&self.cdp, &world.session, evaluated.result, crate::cdp::CALL_TIMEOUT);
+                let value = value_of(&self.cdp, &world.session, evaluated.result, timeout);
                 return self.guarded(value).await.map_err(navigated);
             };
             failure = details.message();
@@ -254,14 +262,13 @@ fn frame_functions(code: &str) -> Vec<String> {
         |body: String| format!("function() {{ return (async function() {{ {body}\n }}).call(this.defaultView); }}");
     let expression = code.trim_end().trim_end_matches(';');
     let mut forms = vec![wrap(format!("return ({expression}\n);"))];
-    let split = expression.char_indices().rev().filter(|&(_, c)| c == ';' || c == '\n').find(|&(at, c)| {
+    // Collect top-level (depth 0, outside strings/templates/comments) `;` and `\n` boundaries so
+    // a semicolon or newline inside an arrow body, template literal or selector never breaks the split.
+    let split = top_level_splits(expression).into_iter().rev().find(|&(at, c)| {
         let (head, tail) = (&expression[..at], &expression[at + 1..]);
         let line = head.rsplit('\n').next().unwrap_or(head);
         let tail_code = tail.trim();
-        !tail_code.is_empty()
-            && !tail_code.starts_with("//")
-            && !line.contains("//")
-            && (c == ';' || ends_statement(head, line, tail))
+        !tail_code.is_empty() && !tail_code.starts_with("//") && (c == ';' || ends_statement(head, line, tail))
     });
     if let Some((at, _)) = split {
         let (head, last) = (&expression[..=at], &expression[at + 1..]);
@@ -269,6 +276,79 @@ fn frame_functions(code: &str) -> Vec<String> {
     }
     forms.push(wrap(code.to_owned()));
     forms
+}
+
+/// Byte offsets of `;` and `\n` at brace/paren/bracket depth 0 outside strings and comments.
+fn top_level_splits(code: &str) -> Vec<(usize, char)> {
+    let bytes = code.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut depth = 0_usize;
+    let mut quote: Option<u8> = None;
+    let mut line_comment = false;
+    let mut block_comment = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        if line_comment {
+            if b == b'\n' {
+                line_comment = false;
+                if depth == 0 {
+                    out.push((i, '\n'));
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if block_comment {
+            if b == b'*' && next == Some(b'/') {
+                block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match (b, next) {
+            (b'/', Some(b'/')) => {
+                line_comment = true;
+                i += 2;
+            }
+            (b'/', Some(b'*')) => {
+                block_comment = true;
+                i += 2;
+            }
+            (b'\'' | b'"' | b'`', _) => {
+                quote = Some(b);
+                i += 1;
+            }
+            (b'(' | b'[' | b'{', _) => {
+                depth += 1;
+                i += 1;
+            }
+            (b')' | b']' | b'}', _) => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            (b';' | b'\n', _) if depth == 0 => {
+                out.push((i, b as char));
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    out
 }
 
 /// Whether a line break between `line` and `tail` surely ends a statement, so `tail` can be
@@ -283,10 +363,11 @@ fn ends_statement(head: &str, line: &str, tail: &str) -> bool {
     let tail = tail.trim_start();
     let continues =
         tail.starts_with(['+', '-', '*', '/', '%', '(', '[', '`', '.', ',', '?', ':', '=', '<', '>', '&', '|', '^']);
-    let first = words(line).next().unwrap_or("");
+    let last_stmt = line.rsplit(';').next().unwrap_or(line).trim();
+    let first = words(last_stmt).next().unwrap_or("");
     // A loop header can follow other statements or a label, or wrap over lines: any `)` ending
     // a line of code that has a loop keyword may close one.
-    let loop_header = line.ends_with(')') && words(head).any(|word| matches!(word, "for" | "while" | "with"));
+    let loop_header = line.ends_with(')') && words(head).any(|word| matches!(word, "for" | "while" | "with" | "if"));
     let heads = matches!(first, "if" | "for" | "while" | "else" | "do" | "with") || line.ends_with("=>");
     !line.is_empty()
         && !continues
@@ -353,14 +434,19 @@ async fn runtime_call(cdp: &Cdp, method: &str, params: &Value, session: &str, ti
 /// Turns a remote result into JSON, awaiting promises.
 async fn value_of(cdp: &Cdp, session: &str, object: RemoteObject, timeout: Duration) -> Result<Value> {
     let Some(id) = object.object_id.clone() else { return Ok(remote_value(object)) };
-    match object.subtype.as_deref() {
+    let outcome = match object.subtype.as_deref() {
         Some("promise") => {
             let params = json!({"promiseObjectId": id});
-            let awaited = runtime_call(cdp, "Runtime.awaitPromise", &params, session, timeout).await?;
-            if let Some(details) = awaited.exception_details {
-                bail!("{}", details.message());
+            match runtime_call(cdp, "Runtime.awaitPromise", &params, session, timeout).await {
+                Ok(awaited) => {
+                    if let Some(details) = awaited.exception_details {
+                        Err(anyhow::anyhow!("{}", details.message()))
+                    } else {
+                        Box::pin(value_of(cdp, session, awaited.result, timeout)).await
+                    }
+                }
+                Err(error) => Err(error),
             }
-            Box::pin(value_of(cdp, session, awaited.result, timeout)).await
         }
         None | Some("array") if object.kind == "object" => {
             let params =
@@ -371,7 +457,9 @@ async fn value_of(cdp: &Cdp, session: &str, object: RemoteObject, timeout: Durat
             }
         }
         _ => Ok(object.description.map_or(Value::Null, Value::String)),
-    }
+    };
+    drop(cdp.start("Runtime.releaseObject", &json!({"objectId": id}), Some(session), crate::cdp::CALL_TIMEOUT));
+    outcome
 }
 
 #[cfg(test)]
@@ -414,5 +502,16 @@ mod tests {
         // Lines without semicolons still give the last value, as `js` does.
         let forms = frame_functions("const a = 1\nconst b = a + 1\nb");
         assert!(forms[1].contains("const b = a + 1\n\nreturn (b\n);"), "{forms:?}");
+        // Semicolons inside a block arrow function or string do not break the split.
+        let forms = frame_functions(
+            "const rows = [...document.querySelectorAll('tr')]; rows.map(r => { const t = r.textContent; return t.trim(); })",
+        );
+        assert!(
+            forms[1].contains("return ( rows.map(r => { const t = r.textContent; return t.trim(); })\n);"),
+            "{forms:?}"
+        );
+        // `if` after another statement on the same line does not return the body.
+        let forms = frame_functions("a(); if (c)\nb()");
+        assert!(forms.iter().all(|form| !form.contains("return (b()")), "{forms:?}");
     }
 }

@@ -25,7 +25,7 @@ const SHOWN: usize = 20;
 /// Coverage being collected on a tab.
 #[derive(Debug)]
 pub(super) struct Run {
-    session: Arc<str>,
+    pub(super) session: Arc<str>,
     /// The page's own style sheets seen since coverage started, by id.
     sheets: HashMap<String, Sheet>,
 }
@@ -112,7 +112,7 @@ pub(super) async fn start(cx: &mut Cx<'_>, page: &Arc<Page>) -> Result<()> {
 
 /// Turns off what coverage turned on; the Profiler stays on while a CPU profile records.
 async fn finish(page: &Page, session: &str) {
-    let profiling = page.devtools.lock().expect("devtools lock").profiling();
+    let profiling = page.devtools.lock().expect("devtools lock").profiling(session);
     let s = Some(session);
     let js = async {
         page.cdp.send("Profiler.stopPreciseCoverage", json!({}), s).await.ok();
@@ -132,17 +132,8 @@ pub(super) async fn stop(cx: &mut Cx<'_>, page: &Arc<Page>, output: Option<&Path
     if page.devtools.lock().expect("devtools lock").coverage.is_none() {
         bail!("no coverage is running on this tab; `hba perf coverage start` begins it");
     }
-    // Taking the coverage ends it, so the file is opened first: a path that cannot be written
-    // leaves coverage running.
-    let file = match output {
-        Some(output) => {
-            let path = cx.path(output);
-            let file = output::create_private(&path).with_context(|| format!("creating {}", path.display()))?;
-            Some((path, file))
-        }
-        None => None,
-    };
-    let saved = file.as_ref().map(|(path, _)| path.clone());
+    let target_path = output.map(|output| cx.path(output));
+    let saved = target_path.clone();
     // Its own task, so a client that hangs up still gets the coverage saved and Profiler, CSS and
     // DOM turned off.
     let page = Arc::clone(page);
@@ -156,12 +147,19 @@ pub(super) async fn stop(cx: &mut Cx<'_>, page: &Arc<Page>, output: Option<&Path
         finish(&page, &run.session).await;
         let (js, css) = (js.context("reading JavaScript coverage")?, css.context("reading CSS coverage")?);
         let sheets = run.sheets;
-        let Some((path, file)) = file else {
+        let Some(path) = target_path else {
             return Ok((sheets, js, css));
         };
-        // Coverage of a large app runs to megabytes; the write stays off the runtime thread.
+        let tmp = output::temp_sibling(&path);
+        // Coverage of a large app runs to megabytes; write to a temp private file off the runtime thread.
         tokio::task::spawn_blocking(move || -> Result<_> {
-            save(file, &js, &css, &sheets).with_context(|| format!("writing {}", path.display()))?;
+            let outcome = output::create_private(&tmp)
+                .and_then(|file| save(file, &js, &css, &sheets))
+                .and_then(|()| std::fs::rename(&tmp, &path));
+            if let Err(error) = outcome {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(error).with_context(|| format!("writing {}", path.display()));
+            }
             Ok((sheets, js, css))
         })
         .await?

@@ -140,11 +140,7 @@ pub fn daemon(cx: &mut Cx<'_>, op: DaemonOp) {
             } else {
                 cx.say("daemon stopping; tabs stay open");
             }
-            let hub = Arc::clone(cx.hub);
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                hub.stop.notify_one();
-            });
+            cx.hub.stop.notify_one();
         }
     }
 }
@@ -170,8 +166,10 @@ pub async fn doctor(cx: &mut Cx<'_>) -> Result<()> {
     }
     let flags = config.flags_file();
     let port_flag = std::fs::read_to_string(&flags).ok().and_then(|text| {
-        text.lines().filter(|line| !line.trim_start().starts_with('#')).find_map(|line| {
-            line.split_whitespace().find_map(|word| word.strip_prefix("--remote-debugging-port=").map(str::to_owned))
+        text.lines().rev().filter(|line| !line.trim_start().starts_with('#')).find_map(|line| {
+            line.split_whitespace()
+                .rev()
+                .find_map(|word| word.strip_prefix("--remote-debugging-port=").map(str::to_owned))
         })
     });
     let inspect = config.browser.inspect_page();
@@ -239,13 +237,15 @@ pub async fn doctor(cx: &mut Cx<'_>) -> Result<()> {
     Ok(())
 }
 
-fn which(program: &std::path::Path) -> Option<std::path::PathBuf> {
+pub(crate) fn which(program: &std::path::Path) -> Option<std::path::PathBuf> {
     if program.components().count() > 1 {
-        return program.is_file().then(|| program.to_owned());
+        return is_executable(program).then(|| program.to_owned());
     }
-    std::env::var_os("PATH")?
-        .to_str()?
-        .split(':')
-        .map(|dir| std::path::Path::new(dir).join(program))
-        .find(|path| path.is_file())
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths).map(|dir| dir.join(program)).find(|path| is_executable(path))
+}
+
+fn is_executable(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }

@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use crate::cli::{ElementState, FindArgs, GetArgs, GetWhat, IsArgs, SnapArgs, TextArgs};
+use crate::cli::{ElementState, FindArgs, GetArgs, GetWhat, IsArgs, ReadArgs, SnapArgs, TextArgs};
 use crate::daemon::Cx;
 use crate::page::{Arg, Page};
 use crate::snapshot::{self, Baseline, Options};
@@ -18,6 +18,7 @@ pub async fn snap(cx: &mut Cx<'_>, args: SnapArgs) -> Result<()> {
     let page = cx.page().await?;
     let options = Options {
         interactive: args.interactive,
+        compact: args.compact,
         viewport: args.viewport,
         boxes: args.boxes,
         raw: args.raw,
@@ -30,7 +31,15 @@ pub async fn snap(cx: &mut Cx<'_>, args: SnapArgs) -> Result<()> {
         cx.say(format!("{} ({} lines)", path.display(), text.lines().count()));
         return Ok(());
     }
-    emit_budgeted(cx, &text, args.max, "snapshot", "yml", "use -i, -v or -S REF to narrow it")
+    emit_untrusted_budgeted(
+        cx,
+        &text,
+        args.max,
+        "snapshot",
+        "yml",
+        "use -i, -i -c, -v or -S REF to narrow it",
+        &page.url(),
+    )
 }
 
 /// After an action, what changed since the tab's last snapshot, taken the same way again.
@@ -42,7 +51,15 @@ pub async fn snap_diff(cx: &mut Cx<'_>, page: &Arc<Page>) -> Result<()> {
         Err(_) if scope.is_some() => snapshot_text(page, options, None, true, cx.timeout).await?,
         Err(error) => return Err(error),
     };
-    emit_budgeted(cx, &text, SNAP_BUDGET, "snapshot", "yml", "use -i, -v or -S REF to narrow it")
+    emit_untrusted_budgeted(
+        cx,
+        &text,
+        SNAP_BUDGET,
+        "snapshot",
+        "yml",
+        "use -i, -i -c, -v or -S REF to narrow it",
+        &page.url(),
+    )
 }
 
 /// A fresh snapshot taken with `options`, of the subtree of `scope` (a ref or selector) if
@@ -105,16 +122,48 @@ fn diff_text(
 
 /// Prints `text`, or its head plus the path of a file holding all of it.
 pub fn emit_budgeted(cx: &mut Cx<'_>, text: &str, max: usize, stem: &str, extension: &str, hint: &str) -> Result<()> {
+    emit_inner(cx, text, max, stem, extension, hint, None)
+}
+
+/// Like [`emit_budgeted`], wrapping the printed text in untrusted-content boundary markers
+/// when `--boundaries` or `content_boundaries` is enabled.
+pub fn emit_untrusted_budgeted(
+    cx: &mut Cx<'_>,
+    text: &str,
+    max: usize,
+    stem: &str,
+    extension: &str,
+    hint: &str,
+    source: &str,
+) -> Result<()> {
+    emit_inner(cx, text, max, stem, extension, hint, Some(source))
+}
+
+fn emit_inner(
+    cx: &mut Cx<'_>,
+    text: &str,
+    max: usize,
+    stem: &str,
+    extension: &str,
+    hint: &str,
+    untrusted_source: Option<&str>,
+) -> Result<()> {
     let (head, rest) = crate::output::head_lines(text, max);
     if rest == 0 {
         if !text.is_empty() {
-            cx.say(text);
+            match untrusted_source {
+                Some(source) => cx.say_untrusted(text, source),
+                None => cx.say(text),
+            }
         }
         return Ok(());
     }
     let path = cx.artifact(stem, extension)?;
     std::fs::write(&path, text)?;
-    cx.say(head);
+    match untrusted_source {
+        Some(source) => cx.say_untrusted(head, source),
+        None => cx.say(head),
+    }
     cx.say(format!("… {rest} more lines in {} ({hint})", path.display()));
     Ok(())
 }
@@ -151,12 +200,12 @@ pub async fn find(cx: &mut Cx<'_>, args: FindArgs) -> Result<()> {
     if total == 0 {
         bail!("nothing on the page matches {:?}", args.query);
     }
-    for hit in shown {
-        cx.say(hit);
-    }
+    let mut out = shown.join("\n");
     if total > SHOWN {
-        cx.say(format!("… {} more; refine the query or add --role", total - SHOWN));
+        use std::fmt::Write as _;
+        let _ = write!(out, "\n… {} more; refine the query or add --role", total - SHOWN);
     }
+    cx.say_untrusted(&out, &page.url());
     Ok(())
 }
 
@@ -169,6 +218,126 @@ fn line_matches(line: &str, query: &str, role: Option<&str>) -> bool {
         key.split([' ', ':']).next().is_some_and(|found| role.is_some_and(|role| found.eq_ignore_ascii_case(role)))
     };
     line.to_lowercase().contains(query) && (role.is_none() || role_matches())
+}
+
+/// Self-contained Readability-style extractor run inside `hba`'s isolated world.
+const READABILITY_JS: &str = r#"function(target) {
+  const doc = this.document;
+  const NOISE = [
+    'script', 'style', 'noscript', 'iframe', 'svg', 'canvas', 'template', 'nav', 'aside', 'footer', 'form',
+    '[role="navigation"]', '[role="banner"]', '[role="contentinfo"]', '[role="complementary"]', '[role="search"]',
+    '[aria-hidden="true"]', '.cookie-banner', '.cookie-consent', '#cookie-banner',
+    '[class*="cookie" i]', '[id*="cookie" i]', '[class*="ad-" i]', '[class*="ads-" i]',
+    '[class*="advert" i]', '[class*="sidebar" i]', '[class*="breadcrumb" i]'
+  ].join(',');
+  const pickRoot = () => {
+    if (target) return target;
+    const direct = doc.querySelector('article') || doc.querySelector('main') || doc.querySelector('[role="main"]');
+    if (direct && (direct.textContent || '').trim().length >= 80) return direct;
+    let best = null, bestScore = 0;
+    for (const el of doc.querySelectorAll('article, main, section, div')) {
+      if (el.matches('nav, aside, footer, header')) continue;
+      let pLen = 0, aLen = 0;
+      for (const p of el.querySelectorAll('p')) {
+        if (p.closest('nav, aside, footer, form')) continue;
+        pLen += (p.textContent || '').trim().length;
+      }
+      if (pLen < 80) continue;
+      for (const a of el.querySelectorAll('a')) aLen += (a.textContent || '').trim().length;
+      const total = Math.max(1, (el.textContent || '').trim().length);
+      const linkDensity = Math.min(0.95, aLen / total);
+      const score = pLen * (1 - linkDensity) - Math.max(0, total - pLen) * 0.02;
+      if (score > bestScore) { bestScore = score; best = el; }
+    }
+    return best || doc.body || doc.documentElement;
+  };
+  const root = pickRoot();
+  if (!root) return '';
+  const clone = root.cloneNode(true);
+  if (clone.querySelectorAll) {
+    for (const el of [...clone.querySelectorAll(NOISE)]) el.remove();
+    for (const el of [...clone.querySelectorAll('[hidden], [style]')]) {
+      if (el.hasAttribute('hidden')) { el.remove(); continue; }
+      const st = (el.getAttribute('style') || '').toLowerCase();
+      if (/display\s*:\s*none|visibility\s*:\s*hidden/.test(st)) el.remove();
+    }
+    for (const hdr of [...clone.querySelectorAll('header')]) {
+      const inArticle = clone.tagName === 'ARTICLE' || !!hdr.closest('article');
+      if (!inArticle && (!hdr.querySelector('h1') || hdr.querySelector('nav'))) hdr.remove();
+    }
+  }
+  const clean = s => (s || '').replace(/\s+/g, ' ').trim();
+  const lines = [];
+  const pushBlank = () => { if (lines.length && lines[lines.length - 1] !== '') lines.push(''); };
+  const walk = node => {
+    if (!node) return;
+    if (node.nodeType === 3) {
+      const t = clean(node.nodeValue);
+      if (t) lines.push(t);
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const tag = node.tagName.toLowerCase();
+    if (/^h[1-6]$/.test(tag)) {
+      const t = clean(node.textContent);
+      if (t) { pushBlank(); lines.push('#'.repeat(Number(tag[1])) + ' ' + t); pushBlank(); }
+      return;
+    }
+    if (tag === 'pre') {
+      const raw = (node.textContent || '').replace(/\r\n/g, '\n').replace(/\n+$/, '');
+      if (raw.trim()) { pushBlank(); lines.push('```'); lines.push(raw); lines.push('```'); pushBlank(); }
+      return;
+    }
+    if (tag === 'blockquote') {
+      const t = clean(node.textContent);
+      if (t) { pushBlank(); lines.push('> ' + t); pushBlank(); }
+      return;
+    }
+    if (tag === 'li') {
+      const t = clean(node.textContent);
+      if (t) lines.push('- ' + t);
+      return;
+    }
+    if (tag === 'tr') {
+      const cells = [...node.querySelectorAll('th, td')].map(c => clean(c.textContent)).filter(Boolean);
+      if (cells.length) lines.push(cells.join(' | '));
+      return;
+    }
+    if (tag === 'p') {
+      const t = clean(node.textContent);
+      if (t) { pushBlank(); lines.push(t); pushBlank(); }
+      return;
+    }
+    if (tag === 'ul' || tag === 'ol' || tag === 'table') pushBlank();
+    for (const child of node.childNodes) walk(child);
+    if (tag === 'ul' || tag === 'ol' || tag === 'table') pushBlank();
+  };
+  walk(clone);
+  const body = lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  const title = clean(doc.title);
+  const url = String(this.window.location && this.window.location.href || '');
+  const out = [];
+  if (title && !body.startsWith('# ' + title)) out.push('# ' + title);
+  if (url) out.push(url);
+  if (body) { if (out.length) out.push(''); out.push(body); }
+  return out.join('\n');
+}"#;
+
+pub async fn read(cx: &mut Cx<'_>, args: ReadArgs) -> Result<()> {
+    let page = cx.page().await?;
+    let value = if let Some(target) = &args.target {
+        let element = page.locate(target, cx.timeout).await?;
+        page.call(&element.world, READABILITY_JS, &[Arg::Object(&element.object)]).await?
+    } else {
+        let world = page.main_world().await?;
+        page.call(&world, READABILITY_JS, &[Arg::Value(Value::Null)]).await?
+    };
+    let text = value.as_str().unwrap_or_default();
+    if text.is_empty() {
+        cx.say("(no readable content)");
+        return Ok(());
+    }
+    emit_untrusted_budgeted(cx, text, args.max, "read", "md", "use `hba read TARGET` or `--max`", &page.url())
 }
 
 pub async fn text(cx: &mut Cx<'_>, args: TextArgs) -> Result<()> {
@@ -188,7 +357,7 @@ pub async fn text(cx: &mut Cx<'_>, args: TextArgs) -> Result<()> {
         cx.say("(no text)");
         return Ok(());
     }
-    emit_budgeted(cx, text, args.max, "text", "txt", "use `hba text TARGET` for one part")
+    emit_untrusted_budgeted(cx, text, args.max, "text", "txt", "use `hba text TARGET` for one part", &page.url())
 }
 
 pub async fn get(cx: &mut Cx<'_>, args: GetArgs) -> Result<()> {
@@ -200,7 +369,7 @@ pub async fn get(cx: &mut Cx<'_>, args: GetArgs) -> Result<()> {
     if args.what == GetWhat::Title {
         let world = page.main_world().await?;
         let title = page.call(&world, "function() { return this.document.title; }", &[]).await?;
-        cx.say(title.as_str().unwrap_or_default());
+        cx.say_untrusted(title.as_str().unwrap_or_default(), &page.url());
         return Ok(());
     }
     let target = args.target.as_deref().context("give a TARGET (ref or selector)")?;
@@ -249,7 +418,11 @@ pub async fn get(cx: &mut Cx<'_>, args: GetArgs) -> Result<()> {
         Value::Null => cx.say("(none)"),
         Value::String(text) => {
             let text = crate::output::render_value(&Value::String(text), args.max);
-            cx.say(text);
+            if matches!(args.what, GetWhat::Html | GetWhat::Inner | GetWhat::Value | GetWhat::Attr) {
+                cx.say_untrusted(&text, &page.url());
+            } else {
+                cx.say(text);
+            }
         }
         other => cx.say(other.to_string()),
     }

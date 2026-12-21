@@ -92,7 +92,7 @@ pub async fn net(cx: &mut Cx<'_>, args: NetArgs) -> Result<()> {
         Some(NetOp::Clear) => {
             let cleared = {
                 let mut log = page.network.lock().expect("network lock");
-                let count = log.iter().count();
+                let count = log.len();
                 log.clear();
                 count
             };
@@ -131,7 +131,7 @@ fn list(cx: &mut Cx<'_>, page: &Page, filter: &Filter, last: usize) -> Result<()
         let (earlier, shown) = tail(&matching, last);
         let json: Vec<Value> =
             if cx.json { shown.iter().map(|request| request_json(request)).collect() } else { Vec::new() };
-        (shown.iter().map(|request| request.summary()).collect::<Vec<String>>(), json, earlier, log.iter().count())
+        (shown.iter().map(|request| request.summary()).collect::<Vec<String>>(), json, earlier, log.len())
     };
     if cx.json {
         cx.say(serde_json::to_string(&json)?);
@@ -258,17 +258,22 @@ fn redact(name: &str, value: &str) -> String {
         "cookie" => value
             .split(';')
             .map(|pair| {
-                pair.trim()
-                    .split_once('=')
-                    .map_or_else(|| pair.trim().to_owned(), |(name, secret)| format!("{name}={}", hidden(secret)))
+                let pair = pair.trim();
+                if pair.is_empty() {
+                    return String::new();
+                }
+                pair.split_once('=').map_or_else(|| hidden(pair), |(name, secret)| format!("{name}={}", hidden(secret)))
             })
             .collect::<Vec<_>>()
             .join("; "),
         "set-cookie" => {
             let (pair, attributes) = value.split_once(';').unwrap_or((value, ""));
-            let pair = pair
-                .split_once('=')
-                .map_or_else(|| pair.to_owned(), |(name, secret)| format!("{name}={}", hidden(secret)));
+            let pair = pair.trim();
+            let pair = if pair.is_empty() {
+                String::new()
+            } else {
+                pair.split_once('=').map_or_else(|| hidden(pair), |(name, secret)| format!("{name}={}", hidden(secret)))
+            };
             if attributes.is_empty() { pair } else { format!("{pair};{attributes}") }
         }
         _ => match value.split_once(' ') {
@@ -347,7 +352,15 @@ async fn body(cx: &mut Cx<'_>, page: &Page, id: &str, output: Option<&Path>, max
         cx.say(format!("#{} has an empty body", request.id));
         return Ok(());
     }
-    crate::inspect::emit_budgeted(cx, &text, max, "body", extension_of(mime), "the whole body is in the file")
+    crate::inspect::emit_untrusted_budgeted(
+        cx,
+        &text,
+        max,
+        "body",
+        extension_of(mime),
+        "the whole body is in the file",
+        &request.url,
+    )
 }
 
 /// File extension for a body's MIME type.
@@ -407,19 +420,53 @@ struct Content {
     file_type: Option<&'static str>,
 }
 
+fn is_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn has_ctl(value: &str) -> bool {
+    value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+}
+
 fn mock(status: u16, content: &Content, content_type: Option<String>, extra: &[String]) -> Result<Mock> {
-    if !(100..=599).contains(&status) {
-        bail!("--status {status} is not an HTTP status code");
+    if !(200..=599).contains(&status) {
+        bail!("--status {status} must be an HTTP status code between 200 and 599");
     }
     let content_type =
         content_type.unwrap_or_else(|| content.file_type.unwrap_or_else(|| sniff(&content.bytes)).to_owned());
+    if has_ctl(&content_type) {
+        bail!("--type must not contain CR, LF or NUL");
+    }
     let mut headers = vec![("Content-Type".to_owned(), content_type)];
     for header in extra {
         let (name, value) =
             header.split_once(':').with_context(|| format!("--header {header:?} needs the form Name:Value"))?;
         let (name, value) = (name.trim(), value.trim());
-        if name.is_empty() {
-            bail!("--header {header:?} has no name");
+        if !is_header_name(name) {
+            bail!("--header {header:?} has an invalid HTTP header name");
+        }
+        if has_ctl(value) {
+            bail!("--header {header:?} must not contain CR, LF or NUL");
         }
         if name.eq_ignore_ascii_case("content-type") {
             value.clone_into(&mut headers[0].1);
@@ -467,16 +514,26 @@ fn sniff(body: &[u8]) -> &'static str {
     }
 }
 
-async fn route(cx: &mut Cx<'_>, page: &Page, rules: Vec<Rule>) -> Result<()> {
+async fn route(cx: &mut Cx<'_>, page: &Arc<Page>, rules: Vec<Rule>) -> Result<()> {
     let added: Vec<String> = rules.iter().map(ToString::to_string).collect();
-    let total = {
+    let (previous, total) = {
         let mut table = page.routes.lock().expect("routes lock");
+        let previous = table.clone();
         for rule in rules {
             table.add(rule);
         }
-        table.len()
+        (previous, table.len())
     };
-    crate::routes::apply(page).await?;
+    let page_task = Arc::clone(page);
+    let applied = super::to_completion(async move {
+        let outcome = crate::routes::apply(&page_task).await;
+        if outcome.is_err() {
+            *page_task.routes.lock().expect("routes lock") = previous;
+        }
+        outcome
+    })
+    .await;
+    applied?;
     let tab = cx.tab_number(&page.tab);
     for rule in &added {
         cx.say(format!("{rule} on {tab}"));
@@ -485,23 +542,36 @@ async fn route(cx: &mut Cx<'_>, page: &Page, rules: Vec<Rule>) -> Result<()> {
     Ok(())
 }
 
-async fn unroute(cx: &mut Cx<'_>, page: &Page, pattern: Option<&str>) -> Result<()> {
-    let (removed, left) = {
+async fn unroute(cx: &mut Cx<'_>, page: &Arc<Page>, pattern: Option<&str>) -> Result<()> {
+    let (previous, removed, left) = {
         let mut rules = page.routes.lock().expect("routes lock");
+        let previous = rules.clone();
         let removed = rules.remove(pattern);
-        (removed, rules.iter().map(ToString::to_string).collect::<Vec<String>>())
+        (previous, removed, rules.iter().map(ToString::to_string).collect::<Vec<String>>())
     };
     if removed == 0 {
         match pattern {
             Some(pattern) if left.is_empty() => bail!("no rule for {pattern}; no rules are active"),
             Some(pattern) => bail!("no rule for {pattern}; active: {}", left.join("; ")),
             None => {
+                // Still sync Fetch.disable in case an earlier call left interception desynced.
+                let page_task = Arc::clone(page);
+                super::to_completion(async move { crate::routes::apply(&page_task).await }).await.ok();
                 cx.say("no rules were active");
                 return Ok(());
             }
         }
     }
-    crate::routes::apply(page).await?;
+    let page_task = Arc::clone(page);
+    let applied = super::to_completion(async move {
+        let outcome = crate::routes::apply(&page_task).await;
+        if outcome.is_err() {
+            *page_task.routes.lock().expect("routes lock") = previous;
+        }
+        outcome
+    })
+    .await;
+    applied?;
     if left.is_empty() {
         cx.say(format!("removed {}; requests are no longer intercepted", output::count(removed, "rule")));
     } else {
