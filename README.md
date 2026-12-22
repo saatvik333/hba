@@ -94,7 +94,7 @@ In v0.3.0 on the same headless Helium fixture (`shop.html`):
 - `--no-settle` brings warm `click` from 157 ms to **49 ms** and `fill` from 112 ms to **5 ms**.
 - `snap -i -c` cuts interactive snapshots from 13,856 to **7,650 chars** (-45%).
 - `hba read` extracts readable text in **5,137 chars**, down from 27,623 full snapshot chars (-81%).
-- [skill/SKILL.md](skill/SKILL.md) shrunk 11.7% in v0.3.0 (7,042 bytes; **7,135 bytes** in v0.3.2 after adding `net clear`, `ext rm`, and all 7 Chromium browsers).
+- [skill/SKILL.md](skill/SKILL.md) shrunk 11.7% in v0.3.0 (7,042 bytes; **7,419 bytes** in v0.3.2 after adding `net clear`, `ext rm`, all 7 Chromium browsers, and `hba ai`).
 
 In v0.3.2 with the optional [`hba ai`](addons/hba-ai/README.md) add-on (`github.com/saatvik333/hba`, free-tier `gemini-4-helium` + `gemini-decision-2`):
 - `hba ai snap` cuts `snap -i -c` from 15,084 chars to **185 chars** (**-98.8%**).

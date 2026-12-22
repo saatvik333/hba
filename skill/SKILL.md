@@ -86,6 +86,9 @@ checks). `click`, `fill` and `press` take `-d` for a snapshot diff.
 - `hba js --world EXT 'window.contentState'` runs in the content-script world (enables Runtime for
   the call: detectable).
 
+## Optional Gemini add-on (`hba ai`)
+- When `hba-ai` is installed: `hba ai snap [goal]`, `hba ai read [question]`, `hba ai net [query] [--failed]`, `hba ai compress [instruction]`, `hba ai gate [KEY=QUESTION ...] [--shot] [--expect 'KEY>=0.7']`, `hba ai auth [login|status|logout]`.
+
 ## Rules
 - Input is real. Don't use JS shortcuts (`element.click()` via `js`) when a real action exists:
   they look automated.
