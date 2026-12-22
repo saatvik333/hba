@@ -1338,7 +1338,11 @@ fn check_domain_policy_live(rig: &Rig) {
     rig.ok_with(sp, &["open", &format!("http://127.0.0.1:{}/home", addr.port())], &policy_vars);
     let _ = rig.ok_with(sp, &["click", "#ext"], &policy_vars);
     let current = rig.ok_with(sp, &["get", "url"], &policy_vars);
-    assert!(current.contains("127.0.0.1"), "click must not navigate to blocked host, got {current}");
+    let current = current.trim();
+    assert!(
+        !current.contains("localhost") && (current.contains("127.0.0.1") || current.starts_with("chrome-error://")),
+        "click must not navigate to blocked host, got {current}"
+    );
     rig.ok_with(sp, &["close"], &policy_vars);
     drop(server);
 }
