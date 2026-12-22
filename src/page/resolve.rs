@@ -51,12 +51,18 @@ impl Page {
         }
         let deadline = Instant::now() + timeout;
         loop {
-            match self.query(target).await {
-                Ok(Some(found)) => return Ok(found),
-                Ok(None) => {}
+            let query = if timeout.is_zero() {
+                Ok(self.query(target).await)
+            } else {
+                tokio::time::timeout_at(deadline.into(), self.query(target)).await
+            };
+            match query {
+                Ok(Ok(Some(found))) => return Ok(found),
+                Ok(Ok(None)) => {}
                 // Between two documents (a redirect after a login) the element is not there yet.
-                Err(error) if crate::inspect::retryable(&error) => {}
-                Err(error) => return Err(error),
+                Ok(Err(error)) if crate::inspect::retryable(&error) => {}
+                Ok(Err(error)) => return Err(error),
+                Err(_) => return Err(NotFound(format!("no element matches {target:?}")).into()),
             }
             if Instant::now() >= deadline {
                 return Err(NotFound(format!("no element matches {target:?}")).into());

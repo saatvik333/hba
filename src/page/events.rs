@@ -204,7 +204,7 @@ impl Page {
             let navs = page.navigations();
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                if page.state().starts == starts && page.navigations() == navs {
+                if page.is_live() && page.state().starts == starts && page.navigations() == navs {
                     page.console.lock().expect("console lock").set_restoring(false);
                     crate::console::reconsider(&page);
                 }

@@ -98,6 +98,14 @@ fn how_to_enable(config: &Config) -> String {
 /// The verified endpoint of the browser using the configured user data directory.
 pub fn discover(config: &Config) -> Result<Endpoint> {
     if let Some(url) = &config.cdp_url {
+        let rest = url.strip_prefix("ws://").context("HBA_CDP must be a ws:// DevTools URL")?;
+        let host = crate::output::host_of(rest);
+        let unbracketed = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+        let is_loopback = unbracketed.eq_ignore_ascii_case("localhost")
+            || unbracketed.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        if !is_loopback {
+            bail!("HBA_CDP host {host:?} must be loopback (localhost, 127.0.0.1, or ::1)");
+        }
         return Ok(Endpoint { browser_id: id_of(url).to_owned(), ws_url: url.clone(), pid: None, approval: false });
     }
     let name = config.browser.name();
@@ -233,7 +241,11 @@ fn listening_inodes(port: u16) -> Result<(Vec<u64>, IpAddr)> {
     let mut saw_v4 = false;
     let mut exposed = false;
     for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        let Ok(text) = fs::read_to_string(table) else { continue };
+        let text = match fs::read_to_string(table) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).with_context(|| format!("reading {table} to verify port {port}")),
+        };
         for line in text.lines().skip(1) {
             let fields: Vec<&str> = line.split_whitespace().collect();
             let (Some(local), Some(&"0A"), Some(inode)) = (fields.get(1), fields.get(3), fields.get(9)) else {
@@ -286,7 +298,17 @@ fn browser_pid_in(user_data_dir: &std::path::Path, process: &str) -> Option<u32>
     let (host, pid) = link.to_str()?.rsplit_once('-')?;
     let pid = pid.parse().ok()?;
     let local = fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
-    (host == local.trim() && is_browser(pid, process)).then_some(pid)
+    if host != local.trim() || !is_browser(pid, process) {
+        return None;
+    }
+    if let Some(flag_dir) = switches(pid).iter().rev().find_map(|arg| arg.strip_prefix("--user-data-dir=")) {
+        let expected = fs::canonicalize(user_data_dir).unwrap_or_else(|_| user_data_dir.to_path_buf());
+        let actual = fs::canonicalize(flag_dir).unwrap_or_else(|_| std::path::PathBuf::from(flag_dir));
+        if actual != expected {
+            return None;
+        }
+    }
+    Some(pid)
 }
 
 /// A browser process named `process` owned by the current user, not one of its children.
@@ -299,15 +321,24 @@ fn is_browser(pid: u32, process: &str) -> bool {
         && !switches(pid).iter().any(|arg| arg.starts_with("--type="))
 }
 
-/// Command-line switches of a process. Chromium rewrites its arguments into one
-/// space-separated process title, so they are split on spaces as well.
+/// Command-line switches of a process. Splits on NUL when present; falls back to spaces only for
+/// Chromium's single NUL-less rewritten process title, and stops switch parsing at `--`.
 fn switches(pid: u32) -> Vec<String> {
     let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) else { return Vec::new() };
-    String::from_utf8_lossy(&cmdline)
-        .split(['\0', ' '])
-        .filter(|arg| arg.starts_with("--"))
-        .map(str::to_owned)
-        .collect()
+    let text = String::from_utf8_lossy(&cmdline);
+    let trimmed = text.trim_end_matches('\0');
+    let parts: Vec<&str> =
+        if trimmed.contains('\0') { trimmed.split('\0').collect() } else { trimmed.split(' ').collect() };
+    let mut out = Vec::new();
+    for arg in parts {
+        if arg == "--" {
+            break;
+        }
+        if arg.starts_with("--") {
+            out.push(arg.to_owned());
+        }
+    }
+    out
 }
 
 /// True when a browser process holds this user data dir.

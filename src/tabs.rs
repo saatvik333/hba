@@ -466,13 +466,21 @@ pub async fn status(cx: &mut Cx<'_>) -> Result<()> {
 }
 
 pub async fn close(cx: &mut Cx<'_>, args: CloseArgs) -> Result<()> {
-    let names: Vec<String> = if args.all {
-        cx.hub.store.lock().expect("store lock").sessions.keys().cloned().collect()
+    let (names, _other_guards) = if args.all {
+        let mut guards = Vec::new();
+        let mut locked = vec![cx.session.clone()];
+        loop {
+            let names: Vec<String> = cx.hub.store.lock().expect("store lock").sessions.keys().cloned().collect();
+            let missing: Vec<String> = names.iter().filter(|n| !locked.contains(n)).cloned().collect();
+            if missing.is_empty() {
+                break (names, guards);
+            }
+            guards.extend(cx.hub.lock_sessions(&missing, &cx.session, cx.timeout).await?);
+            locked.extend(missing);
+        }
     } else {
-        vec![cx.session.clone()]
+        (vec![cx.session.clone()], Vec::new())
     };
-    let _other_guards =
-        if args.all { cx.hub.lock_sessions(&names, &cx.session, cx.timeout).await? } else { Vec::new() };
     let any = {
         let store = cx.hub.store.lock().expect("store lock");
         names.iter().any(|name| store.sessions.get(name).is_some_and(|session| !session.tabs.is_empty()))

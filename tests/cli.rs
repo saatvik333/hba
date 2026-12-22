@@ -118,6 +118,11 @@ impl Home {
         for dir in ["runtime", "config/hba", "data", "xdg-data"] {
             fs::create_dir_all(root.join(dir)).expect("create test directories");
         }
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(root.join("runtime"), fs::Permissions::from_mode(0o700))
+                .expect("chmod test runtime dir");
+        }
         fs::write(root.join("data/Local State"), LOCAL_STATE).expect("write Local State");
         Self { root, browser: None }
     }
@@ -165,6 +170,7 @@ impl Home {
             "HBA_TRACE",
             "HBA_SESSION",
             "HBA_PROFILE",
+            "HBA_AI_BIN",
         ] {
             command.env_remove(name);
         }
@@ -825,14 +831,36 @@ fn ai_addon_forwarding_policy_config_and_run_script() {
 
     let home = Home::new("ai-addon");
     let addon = home.path("fake-hba-ai");
-    fs::write(&addon, "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$HBA_SESSION\" \"$HBA_TAB\" \"$*\"\n").expect("write fake addon");
+    fs::write(
+        &addon,
+        "#!/bin/sh\nprintf '%s|%s|%s|%s|%s|%s|%s|%s\\n' \"$HBA_SESSION\" \"$HBA_PROFILE\" \"$HBA_TAB\" \"$HBA_JSON\" \"$HBA_TIMEOUT\" \"$HBA_NO_SETTLE\" \"$HBA_BOUNDARIES\" \"$*\"\n",
+    )
+    .expect("write fake addon");
     let mut perms = fs::metadata(&addon).expect("stat fake addon").permissions();
     perms.set_mode(0o755);
     fs::set_permissions(&addon, perms).expect("chmod fake addon");
 
     let vars = [("HBA_AI_BIN", addon.as_path())];
-    let out = home.ok(&["-s", "demo", "-T", "t3", "ai", "snap", "find login"], &vars);
-    assert_eq!(out.trim(), "demo|t3|snap find login");
+    let out = home.ok(
+        &[
+            "-s",
+            "demo",
+            "-p",
+            "work",
+            "-T",
+            "t3",
+            "--json",
+            "--timeout",
+            "12",
+            "--no-settle",
+            "--boundaries",
+            "ai",
+            "snap",
+            "find login",
+        ],
+        &vars,
+    );
+    assert_eq!(out.trim(), "demo|work|t3|1|12|1|1|snap find login");
 
     // deny_commands blocks ai
     home.write_config("deny_commands = [\"ai\"]\n");

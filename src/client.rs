@@ -148,7 +148,13 @@ fn spawn_daemon(runtime: &Path) -> Result<()> {
     if fs::metadata(&path).is_ok_and(|meta| meta.len() > LOG_LIMIT) {
         let _ = fs::rename(&path, runtime.join("daemon.log.old"));
     }
-    let log = fs::OpenOptions::new().create(true).append(true).open(&path)?;
+    let log = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        if matches!(fs::symlink_metadata(&path), Ok(meta) if meta.file_type().is_symlink()) {
+            bail!("refusing to follow symlink {}", path.display());
+        }
+        fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&path)?
+    };
     std::process::Command::new(env::current_exe()?)
         .arg(DAEMON_ARG)
         .current_dir("/")
@@ -218,22 +224,27 @@ impl StdinOnce {
     }
 }
 
-fn resolve_env(text: &mut Option<String>, var: &mut Option<String>) -> Result<()> {
+fn resolve_env(text: &mut Option<String>, var: &mut Option<String>) -> Result<bool> {
     if let Some(name) = var.take() {
         let value = env::var(&name).with_context(|| format!("reading environment variable {name}"))?;
         *text = Some(value);
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 fn resolve_inputs(command: &mut Command, stdin: &mut StdinOnce) -> Result<()> {
     match command {
         Command::Fill(args) => {
-            resolve_env(&mut args.text, &mut args.env)?;
+            if resolve_env(&mut args.text, &mut args.env)? {
+                args.secret = true;
+            }
             args.text.as_mut().map_or(Ok(()), |text| stdin.fill(text))
         }
         Command::Type(args) => {
-            resolve_env(&mut args.text, &mut args.env)?;
+            if resolve_env(&mut args.text, &mut args.env)? {
+                args.secret = true;
+            }
             args.text.as_mut().map_or(Ok(()), |text| stdin.fill(text))
         }
         Command::Js(args) => stdin.fill(&mut args.code),

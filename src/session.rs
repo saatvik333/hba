@@ -79,12 +79,26 @@ impl Store {
     pub fn load(path: PathBuf) -> Self {
         let mut store = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice::<Self>(&bytes).unwrap_or_else(|error| {
-                let aside = path.with_extension("json.damaged");
-                let _ = std::fs::rename(&path, &aside);
-                eprintln!("hba: {} was damaged ({error}); moved to {}", path.display(), aside.display());
+                let mut aside = path.with_extension("json.damaged");
+                if aside.exists() {
+                    let nanos = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos();
+                    aside = path.with_extension(format!("json.damaged.{nanos}"));
+                }
+                if let Err(rename_err) = std::fs::rename(&path, &aside) {
+                    eprintln!("hba: could not move damaged {} ({rename_err})", path.display());
+                } else {
+                    eprintln!("hba: {} was damaged ({error}); moved to {}", path.display(), aside.display());
+                }
                 Self::default()
             }),
-            Err(_) => Self::default(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(error) => {
+                eprintln!("hba: reading {} failed ({error}); starting with empty session state", path.display());
+                Self::default()
+            }
         };
         store.path = path;
         store
@@ -92,18 +106,9 @@ impl Store {
 
     /// Writes the store atomically, readable only by the user.
     pub fn save(&mut self) -> Result<()> {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let tmp = self.path.with_extension("json.tmp");
-        let _ = std::fs::remove_file(&tmp);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-            .with_context(|| format!("writing {}", tmp.display()))?;
-        file.write_all(&serde_json::to_vec(self)?).with_context(|| format!("writing {}", tmp.display()))?;
-        std::fs::rename(&tmp, &self.path).with_context(|| format!("replacing {}", self.path.display()))?;
+        let bytes = serde_json::to_vec(self)?;
+        crate::output::write_private(&self.path, &bytes)
+            .with_context(|| format!("replacing {}", self.path.display()))?;
         self.changed = false;
         Ok(())
     }
@@ -129,6 +134,9 @@ impl Store {
     }
 
     pub fn session(&mut self, name: &str) -> &mut Session {
+        if !self.sessions.contains_key(name) {
+            self.changed = true;
+        }
         self.sessions.entry(name.to_owned()).or_default()
     }
 

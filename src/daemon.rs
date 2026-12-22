@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -58,7 +59,13 @@ pub fn main() -> ExitCode {
 async fn serve() -> Result<()> {
     let runtime = ipc::runtime_dir()?;
     let socket = ipc::socket_path(&runtime);
-    let lock = std::fs::File::create(runtime.join("daemon.lock"))?;
+    let lock = {
+        let lock_path = runtime.join("daemon.lock");
+        if matches!(std::fs::symlink_metadata(&lock_path), Ok(meta) if meta.file_type().is_symlink()) {
+            bail!("refusing to follow symlink {}", lock_path.display());
+        }
+        std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(&lock_path)?
+    };
     // A daemon that is shutting down holds the lock until its last command finishes.
     let deadline = Instant::now() + DAEMON_DRAIN + Duration::from_secs(5);
     while lock.try_lock().is_err() {
@@ -71,6 +78,9 @@ async fn serve() -> Result<()> {
     prune_artifacts(&runtime.join(FILES), SystemTime::now());
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket).with_context(|| format!("binding {}", socket.display()))?;
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("restricting permissions on {}", socket.display()))?;
+    let my_uid = std::fs::metadata("/proc/self")?.uid();
     let hub = Arc::new(Hub::new(runtime.clone()));
     eprintln!("hba daemon {BUILD} pid {} listening on {}", std::process::id(), socket.display());
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -80,7 +90,9 @@ async fn serve() -> Result<()> {
     loop {
         tokio::select! {
             accepted = listener.accept() => {
-                if let Ok((stream, _)) = accepted {
+                if let Ok((stream, _)) = accepted
+                    && stream.peer_cred().is_ok_and(|cred| cred.uid() == my_uid)
+                {
                     connections.spawn(Arc::clone(&hub).connection(stream));
                 }
             }
@@ -107,9 +119,16 @@ async fn serve() -> Result<()> {
     // New clients start a fresh daemon, which takes over once the commands in flight finish.
     // Clients already queued are told to retry, which reaches that daemon.
     let _ = std::fs::remove_file(&socket);
-    refuse_queued(listener, &mut connections);
+    refuse_queued(listener, &mut connections, my_uid);
     let drained = async {
-        while connections.join_next().await.is_some() {}
+        while let Some(joined) = connections.join_next().await {
+            if let Err(error) = joined
+                && error.is_panic()
+            {
+                eprintln!("hba daemon: connection task panicked: {error}");
+            }
+        }
+        hub.wait_background().await;
         // The browser shows its approval dialogs one at a time, oldest first, and closing a
         // request does not close its dialog: an unanswered one would sit in front of the next
         // daemon's, where Allow does nothing. So the answer is waited for too.
@@ -118,7 +137,9 @@ async fn serve() -> Result<()> {
             hub.approval_answered().await;
         }
     };
-    let _ = tokio::time::timeout(DAEMON_DRAIN, drained).await;
+    if tokio::time::timeout(DAEMON_DRAIN, drained).await.is_err() {
+        let _ = tokio::time::timeout(Duration::from_secs(2), connections.shutdown()).await;
+    }
     hub.record_abandoned();
     drop(lock);
     Ok(())
@@ -135,6 +156,10 @@ pub struct Hub {
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Serializes `hba close --all` before locking individual sessions to prevent AB-BA deadlocks.
     close_all_gate: tokio::sync::Mutex<()>,
+    /// Serializes `hba browser restart` so concurrent restarts cannot interleave.
+    pub restart_gate: tokio::sync::Mutex<()>,
+    /// Detached tasks (such as browser relaunch) that shutdown waits for before releasing the lock.
+    background: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     source: Arc<Source>,
     pub started: Instant,
     activity: Mutex<Activity>,
@@ -153,6 +178,8 @@ impl Hub {
             handshake: Mutex::new(None),
             locks: Mutex::new(HashMap::new()),
             close_all_gate: tokio::sync::Mutex::new(()),
+            restart_gate: tokio::sync::Mutex::new(()),
+            background: Mutex::new(Vec::new()),
             source: Arc::new(Source::new()),
             started: Instant::now(),
             activity: Mutex::new(Activity { running: 0, since: Instant::now() }),
@@ -186,13 +213,16 @@ impl Hub {
     /// The running browser if one holds the configured user data dir; never launches it.
     /// Returns `Err` when the browser is running with a broken or unverified DevTools endpoint.
     pub async fn running_browser(&self, approval_wait: Duration) -> Result<Option<Arc<Browser>>> {
-        if let Some(browser) = self.connected().await {
+        {
+            let slot = self.browser.lock().await;
             let config = self.config()?;
-            if browser.config().same_browser(&config) {
+            if let Some(browser) = slot.as_ref().filter(|browser| browser.is_connected())
+                && browser.config().same_browser(&config)
+            {
                 if browser.set_config(config) {
                     browser.sync_routes().await?;
                 }
-                return Ok(Some(browser));
+                return Ok(Some(Arc::clone(browser)));
             }
         }
         let config = self.config()?;
@@ -318,11 +348,25 @@ impl Hub {
     /// Whether an approval-mode connection is open, or waits for the user or for a command to
     /// take it.
     fn holds_approval(&self) -> bool {
-        self.handshake
-            .lock()
-            .expect("handshake lock")
-            .as_ref()
-            .is_some_and(|handshake| handshake.ended.borrow().as_ref().is_none_or(Result::is_ok))
+        let live_handshake = {
+            let mut current = self.handshake.lock().expect("handshake lock");
+            if let Some(handshake) = current.as_ref() {
+                let live = match handshake.ended.borrow().as_ref() {
+                    None => true,
+                    Some(Ok(())) => {
+                        handshake.socket.lock().expect("socket lock").as_ref().is_some_and(|(cdp, _)| !cdp.is_closed())
+                    }
+                    Some(Err(_)) => false,
+                };
+                if !live {
+                    *current = None;
+                }
+                live
+            } else {
+                false
+            }
+        };
+        live_handshake
             || self.browser.try_lock().is_ok_and(|slot| {
                 slot.as_ref().is_some_and(|browser| browser.endpoint.approval && browser.is_connected())
             })
@@ -330,13 +374,35 @@ impl Hub {
 
     /// Where this daemon's approval-mode request stands, if it has one no command took yet.
     pub fn approval_request(&self) -> Option<ApprovalRequest> {
-        let current = self.handshake.lock().expect("handshake lock");
+        let mut current = self.handshake.lock().expect("handshake lock");
         let handshake = current.as_ref()?;
-        let ended = handshake.ended.borrow();
-        match ended.as_ref() {
+        let status = match handshake.ended.borrow().as_ref() {
             None => Some(ApprovalRequest::Waiting { behind: handshake.behind }),
-            Some(Ok(())) => Some(ApprovalRequest::Allowed),
+            Some(Ok(())) => handshake
+                .socket
+                .lock()
+                .expect("socket lock")
+                .as_ref()
+                .is_some_and(|(cdp, _)| !cdp.is_closed())
+                .then_some(ApprovalRequest::Allowed),
             Some(Err(_)) => None,
+        };
+        if status.is_none() {
+            *current = None;
+        }
+        status
+    }
+
+    pub fn track_background(&self, handle: tokio::task::JoinHandle<()>) {
+        let mut tasks = self.background.lock().expect("background lock");
+        tasks.retain(|h| !h.is_finished());
+        tasks.push(handle);
+    }
+
+    async fn wait_background(&self) {
+        let tasks: Vec<_> = self.background.lock().expect("background lock").drain(..).collect();
+        for task in tasks {
+            let _ = task.await;
         }
     }
 
@@ -353,7 +419,7 @@ impl Hub {
     fn record_abandoned(&self) {
         let current = self.handshake.lock().expect("handshake lock");
         if let Some(handshake) = current.as_ref().filter(|handshake| handshake.ended.borrow().is_none())
-            && let Err(error) = std::fs::write(self.runtime.join(ABANDONED), &handshake.url)
+            && let Err(error) = crate::output::write_private(&self.runtime.join(ABANDONED), handshake.url.as_bytes())
         {
             eprintln!("hba daemon: recording the unanswered approval request: {error}");
         }
@@ -386,10 +452,9 @@ impl Hub {
     async fn connection(self: Arc<Self>, stream: UnixStream) {
         let (read, mut write) = stream.into_split();
         let mut read = BufReader::new(read);
-        let mut line = String::new();
-        if read.read_line(&mut line).await.is_err() || line.is_empty() {
+        let Ok(Some(line)) = read_request_line(&mut read).await else {
             return;
-        }
+        };
         let reply = match admit(&line, &DAEMON_ENV) {
             Ok(request) => match Box::pin(self.execute(request, hung_up(read))).await {
                 Some(reply) => reply,
@@ -684,13 +749,45 @@ fn admit(line: &str, env: &str) -> Result<Request, Reply> {
     Ok(request)
 }
 
+/// Maximum size of one client request line.
+const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
+
+/// How long a newly accepted client may take to send its single request line.
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn read_request_line(read: &mut BufReader<impl AsyncRead + Unpin>) -> Result<Option<String>> {
+    let mut bytes = Vec::new();
+    let deadline = tokio::time::Instant::now() + REQUEST_READ_TIMEOUT;
+    loop {
+        let chunk = tokio::time::timeout_at(deadline, read.fill_buf()).await.context("reading request timed out")??;
+        if chunk.is_empty() {
+            break;
+        }
+        let newline = chunk.iter().position(|&b| b == b'\n');
+        let take = newline.map_or(chunk.len(), |i| i + 1);
+        if bytes.len() + take > MAX_REQUEST_BYTES {
+            bail!("request line exceeded {MAX_REQUEST_BYTES} bytes");
+        }
+        bytes.extend_from_slice(&chunk[..take]);
+        read.consume(take);
+        if newline.is_some() {
+            break;
+        }
+    }
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(String::from_utf8(bytes).context("request was not UTF-8")?))
+}
+
 /// Answers [`Reply::Restart`] to the clients that connected before the listener closed: their
 /// next attempt reaches the daemon that takes over.
-fn refuse_queued(listener: UnixListener, connections: &mut tokio::task::JoinSet<()>) {
+fn refuse_queued(listener: UnixListener, connections: &mut tokio::task::JoinSet<()>, my_uid: u32) {
     let Ok(listener) = listener.into_std() else { return };
     while let Ok((stream, _)) = listener.accept() {
         if stream.set_nonblocking(true).is_ok()
             && let Ok(stream) = UnixStream::from_std(stream)
+            && stream.peer_cred().is_ok_and(|cred| cred.uid() == my_uid)
         {
             connections.spawn(refuse(stream));
         }
@@ -699,8 +796,8 @@ fn refuse_queued(listener: UnixListener, connections: &mut tokio::task::JoinSet<
 
 async fn refuse(stream: UnixStream) {
     let (read, mut write) = stream.into_split();
-    let mut line = String::new();
-    if BufReader::new(read).read_line(&mut line).await.is_ok_and(|read| read > 0) {
+    let mut read = BufReader::new(read);
+    if matches!(read_request_line(&mut read).await, Ok(Some(_))) {
         let _ = write.write_all(Reply::Restart.line().as_bytes()).await;
     }
 }
@@ -837,7 +934,7 @@ impl Cx<'_> {
     pub fn artifact(&self, stem: &str, extension: &str) -> Result<PathBuf> {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = self.hub.runtime.join(FILES);
-        std::fs::create_dir_all(&dir)?;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
         prune_artifacts(&dir, SystemTime::now());
         let stamp = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -960,11 +1057,19 @@ impl Cx<'_> {
         let browser = self.browser().await?;
         let profile = self.profile(&browser)?;
         let tab = browser.create_tab(&profile, !front).await?;
+        let close_tab = crate::undo::Undo::new({
+            let browser = Arc::clone(&browser);
+            let tab = tab.clone();
+            async move {
+                browser.close_target(&tab).await.ok();
+            }
+        });
         self.hub.save_contexts(&browser);
         self.update_session(|session| {
             session.add(&tab, false);
             session.current = Some(tab.clone());
         })?;
+        close_tab.disarm();
         let page = browser.attach(&tab).await?;
         if let Some(target) = page.page_target() {
             self.group(&browser, &page, &[target]).await;
@@ -1258,7 +1363,8 @@ mod tests {
         client.write_all(request_line(BUILD, "", &serde_json::json!("Back")).as_bytes()).expect("send");
         client.write_all(b"\n").expect("send");
         let mut connections = tokio::task::JoinSet::new();
-        refuse_queued(listener, &mut connections);
+        let my_uid = std::fs::metadata("/proc/self").expect("self metadata").uid();
+        refuse_queued(listener, &mut connections, my_uid);
         while connections.join_next().await.is_some() {}
         let mut reply = String::new();
         std::io::BufReader::new(client).read_line(&mut reply).expect("the reply");

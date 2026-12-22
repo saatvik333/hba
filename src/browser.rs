@@ -310,7 +310,7 @@ impl Browser {
     }
 
     /// Opens a new tab in `profile` and returns its tab target id.
-    pub async fn create_tab(&self, profile: &Profile, background: bool) -> Result<String> {
+    pub async fn create_tab(self: &Arc<Self>, profile: &Profile, background: bool) -> Result<String> {
         let known = {
             let contexts = self.contexts.lock().expect("contexts lock");
             contexts.iter().find(|(_, dir)| **dir == profile.dir).map(|(context, _)| context.clone())
@@ -344,7 +344,7 @@ impl Browser {
 
     /// Learns which profile the default (last-used) context is, with a short-lived probe tab
     /// that reads `chrome://version`. Returns (context, profile directory).
-    async fn identify_default_context(&self) -> Result<Option<(String, String)>> {
+    async fn identify_default_context(self: &Arc<Self>) -> Result<Option<(String, String)>> {
         let created: Created = self
             .cdp
             .call("Target.createTarget", json!({"url": "about:blank", "background": true, "forTab": true}), None)
@@ -405,11 +405,15 @@ impl Browser {
         }
     }
 
-    pub async fn close_target(&self, target: &str) -> Result<()> {
+    pub async fn close_target(self: &Arc<Self>, target: &str) -> Result<()> {
         let page = self.pages.lock().expect("pages lock").remove(target);
         if let Some(page) = page {
             page.mark_detached();
-            crate::storage::on_release(self, &page).await;
+            let browser = Arc::clone(self);
+            let guard = Undo::new(async move {
+                crate::storage::on_release(&browser, &page).await;
+            });
+            guard.finish().await;
         }
         self.cdp.send("Target.closeTarget", json!({"targetId": target}), None).await
     }
@@ -448,11 +452,15 @@ impl Browser {
     }
 
     /// Detaches from a tab without closing it.
-    pub async fn detach(&self, tab: &str) {
+    pub async fn detach(self: &Arc<Self>, tab: &str) {
         let page = self.pages.lock().expect("pages lock").remove(tab);
         if let Some(page) = page {
-            page.detach().await;
-            crate::storage::on_release(self, &page).await;
+            let browser = Arc::clone(self);
+            let guard = Undo::new(async move {
+                page.detach().await;
+                crate::storage::on_release(&browser, &page).await;
+            });
+            guard.finish().await;
         }
     }
 

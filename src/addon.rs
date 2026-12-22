@@ -2,7 +2,8 @@
 
 use std::env;
 use std::ffi::OsStr;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -29,7 +30,14 @@ fn locate_ai_addon() -> Result<PathBuf> {
     let xdg_data = env::var_os("XDG_DATA_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").filter(|value| !value.is_empty()).map(|home| PathBuf::from(home).join(".local/share")));
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|home| home.join(".local/share"))
+        });
     let path_var = env::var_os("PATH");
     find_addon(explicit.as_deref(), exe_dir.as_deref(), xdg_data.as_deref(), path_var.as_deref())
 }
@@ -60,6 +68,9 @@ fn find_addon(
     }
     if let Some(paths) = path_var {
         for dir in env::split_paths(paths) {
+            if !dir.is_absolute() {
+                continue;
+            }
             let candidate = dir.join(AI_ADDON_NAME);
             if is_executable(&candidate) {
                 return Ok(candidate);
@@ -72,7 +83,33 @@ fn find_addon(
 }
 
 fn is_executable(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    let Ok(my_uid) = std::fs::metadata("/proc/self").map(|m| m.uid()) else {
+        return false;
+    };
+    let Ok(link_meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if link_meta.uid() != my_uid && link_meta.uid() != 0 {
+        return false;
+    }
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let mode = meta.permissions().mode();
+    let trusted_owner = meta.uid() == my_uid || meta.uid() == 0;
+    if !meta.is_file() || !trusted_owner || mode & 0o111 == 0 || mode & 0o022 != 0 {
+        return false;
+    }
+    if let Some(parent) = path.parent()
+        && let Ok(pm) = std::fs::metadata(parent)
+    {
+        let pmode = pm.permissions().mode();
+        let ptrusted = pm.uid() == my_uid || pm.uid() == 0;
+        if !ptrusted || (pmode & 0o022 != 0 && pmode & 0o1000 == 0) {
+            return false;
+        }
+    }
+    true
 }
 
 fn run_addon(addon: &Path, cli: &Cli, args: &[String], hba_bin: Option<&Path>) -> Result<u8> {
@@ -103,13 +140,18 @@ fn run_addon(addon: &Path, cli: &Cli, args: &[String], hba_bin: Option<&Path>) -
         cmd.env("HBA_BOUNDARIES", "1");
     }
     let status = cmd.status().with_context(|| format!("running add-on {}", addon.display()))?;
-    Ok(status.code().and_then(|code| u8::try_from(code).ok()).unwrap_or(1))
+    if let Some(code) = status.code() {
+        return Ok(u8::try_from(code).unwrap_or(1));
+    }
+    if let Some(sig) = status.signal() {
+        return Ok(u8::try_from(128 + sig).unwrap_or(128));
+    }
+    Ok(1)
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use clap::Parser;

@@ -630,13 +630,24 @@ async fn har_stop(cx: &mut Cx<'_>, page: &Page, path: Option<&Path>) -> Result<(
     let requests = recording.requests.len();
     let with_bodies = bodies.iter().flatten().count();
     let document = har::build(&recording.requests, bodies, env!("CARGO_PKG_VERSION"));
-    // A HAR file runs to tens of megabytes: it is streamed into the file off the runtime thread.
+    // A HAR file runs to tens of megabytes: it is streamed into a private sibling temp file and
+    // atomically renamed onto `path` so failures never leave a truncated file behind.
     let saved_to = path.clone();
     let size = tokio::task::spawn_blocking(move || -> std::io::Result<u64> {
-        let mut out = std::io::BufWriter::new(output::create_private(&saved_to)?);
-        serde_json::to_writer(&mut out, &document)?;
-        let file = out.into_inner().map_err(std::io::IntoInnerError::into_error)?;
-        Ok(file.metadata()?.len())
+        let tmp = output::temp_sibling(&saved_to);
+        let result = (|| -> std::io::Result<u64> {
+            let mut out = std::io::BufWriter::new(output::create_private(&tmp)?);
+            serde_json::to_writer(&mut out, &document).map_err(std::io::Error::other)?;
+            let file = out.into_inner().map_err(std::io::IntoInnerError::into_error)?;
+            let len = file.metadata()?.len();
+            drop(file);
+            std::fs::rename(&tmp, &saved_to)?;
+            Ok(len)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
     })
     .await?
     .with_context(|| format!("writing {}", path.display()))?;
@@ -679,6 +690,7 @@ fn har_report(
             timeout.as_secs_f32()
         );
     }
+    text.push_str("\nnote: HAR files may contain unredacted cookies and credentials");
     text
 }
 
@@ -785,10 +797,15 @@ mod tests {
             one,
             "saved /tmp/a.har (1 request, 0 with bodies, 2.0 KB)\n\
              1 recorded request had left the log (it keeps the latest 1000)\n\
-             1 response body is left out: the page did not hand it over within 10s (raise --timeout)"
+             1 response body is left out: the page did not hand it over within 10s (raise --timeout)\n\
+             note: HAR files may contain unredacted cookies and credentials"
         );
         let many = har_report(path, 3, 2, 10, 0, 0, Duration::from_secs(10));
-        assert_eq!(many, "saved /tmp/a.har (3 requests, 2 with bodies, 10 B)");
+        assert_eq!(
+            many,
+            "saved /tmp/a.har (3 requests, 2 with bodies, 10 B)\n\
+             note: HAR files may contain unredacted cookies and credentials"
+        );
     }
 
     fn sample() -> Request {

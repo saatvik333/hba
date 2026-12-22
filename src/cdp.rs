@@ -142,7 +142,7 @@ impl Cdp {
                 }
             }
             writer.shut_down();
-            let _ = sink.close().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), sink.close()).await;
         });
         let reader = Arc::clone(&inner);
         let mut stopped = inner.stop.subscribe();

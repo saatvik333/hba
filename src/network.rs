@@ -584,14 +584,20 @@ fn loading_failed(page: &Page, event: &Event) {
     // hba's own block rules fail requests the way a content blocker does; only the rules tell
     // them apart.
     let by_client = failed.error_text == BLOCKED_BY_CLIENT;
-    let url = if by_client {
-        page.network.lock().expect("network lock").entry(&failed.request_id).map(|request| request.url.clone())
+    let url_and_kind = if by_client {
+        page.network
+            .lock()
+            .expect("network lock")
+            .entry(&failed.request_id)
+            .map(|request| (request.url.clone(), request.kind.clone()))
     } else {
         None
     };
-    let intercepted = url.is_some_and(|url| {
+    let intercepted = url_and_kind.is_some_and(|(url, kind)| {
         let rules = page.routes.lock().expect("routes lock");
-        rules.find(&url).is_some_and(|rule| matches!(rule.action, crate::routes::Action::Block))
+        let rule_blocked = rules.find(&url).is_some_and(|rule| matches!(rule.action, crate::routes::Action::Block));
+        let policy_blocked = kind == "Document" && page.domain_policy().check_url(&url).is_err();
+        rule_blocked || policy_blocked
     });
     let mut log = page.network.lock().expect("network lock");
     let Some(request) = log.entry(&failed.request_id) else {
@@ -622,13 +628,13 @@ fn describe_failure(
     let by_extension = error_text == BLOCKED_BY_CLIENT && !intercepted;
     let failure = match blocked_reason {
         _ if intercepted => "blocked by interception".to_owned(),
-        _ if by_extension => "blocked by an extension".to_owned(),
-        // The DevTools request blocking.
+        // The DevTools request blocking (and Fetch domain-policy aborts).
         Some("inspector") => "blocked by interception".to_owned(),
+        _ if by_extension => "blocked by an extension".to_owned(),
         Some(reason) => format!("blocked: {reason}"),
         None => error_text,
     };
-    (failure, !canceled && !by_extension)
+    (failure, !canceled && (!by_extension || blocked_reason == Some("inspector")))
 }
 
 #[derive(Deserialize)]
@@ -818,6 +824,10 @@ mod tests {
         let blocked = || BLOCKED_BY_CLIENT.to_owned();
         assert_eq!(describe_failure(blocked(), None, false, true), ("blocked by interception".to_owned(), true));
         assert_eq!(describe_failure(blocked(), None, false, false), ("blocked by an extension".to_owned(), false));
+        assert_eq!(
+            describe_failure(blocked(), Some("inspector"), false, false),
+            ("blocked by interception".to_owned(), true)
+        );
         let refused = describe_failure("net::ERR_CONNECTION_REFUSED".to_owned(), None, false, false);
         assert_eq!(refused, ("net::ERR_CONNECTION_REFUSED".to_owned(), true));
         assert!(!describe_failure("net::ERR_ABORTED".to_owned(), None, true, false).1);

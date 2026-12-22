@@ -249,10 +249,14 @@ async fn to_frame(page: &Page, element: &Element, point: (f64, f64)) -> Result<(
                  const s = getComputedStyle(w.frameElement); \
                  x += r.left + parseFloat(s.borderLeftWidth) + parseFloat(s.paddingLeft); \
                  y += r.top + parseFloat(s.borderTopWidth) + parseFloat(s.paddingTop); w = w.parent; } \
-               return [x, y]; }",
+               return [x, y, Boolean(w.parent && w.parent !== w && !w.frameElement)]; }",
             &[],
         )
         .await?;
+    if origin[2].as_bool() == Some(true) {
+        let shift = viewport_origin(page, &element.world.frame).await?;
+        return Ok((point.0 - shift.0, point.1 - shift.1));
+    }
     let shift = quad_origin(page, &element.world.frame).await?;
     let same_process = (origin[0].as_f64().unwrap_or(0.0), origin[1].as_f64().unwrap_or(0.0));
     Ok((point.0 - same_process.0 - shift.0, point.1 - same_process.1 - shift.1))
@@ -267,7 +271,19 @@ pub async fn after(
     watch: crate::daemon::PopupWatch,
     diff: bool,
 ) -> Result<()> {
-    page.settle_with(mark, cx.timeout, cx.settle_cap()).await?;
+    after_with(cx, browser, page, mark, watch, diff, cx.timeout).await
+}
+
+async fn after_with(
+    cx: &mut Cx<'_>,
+    browser: &Arc<Browser>,
+    page: &Arc<Page>,
+    mark: &Mark,
+    watch: crate::daemon::PopupWatch,
+    diff: bool,
+    timeout: Duration,
+) -> Result<()> {
+    page.settle_with(mark, timeout, cx.settle_cap()).await?;
     cx.adopt_popups(browser, page, watch).await?;
     let mut report = String::new();
     page.report(mark, &mut report);
@@ -281,11 +297,13 @@ pub async fn after(
 }
 
 pub async fn click(cx: &mut Cx<'_>, args: ClickArgs) -> Result<()> {
+    let cmd_deadline = crate::page::Deadline::after(cx.timeout);
+    let act_deadline = crate::page::Deadline::after(action_timeout(cx));
     let page = cx.page().await?;
     let browser = cx.browser().await?;
     let modifiers = input::modifier_mask(&args.modifiers)?;
-    let element = page.resolve(&args.target, action_timeout(cx)).await?;
-    let point = actionable_point(&page, &element, args.at, args.force, action_timeout(cx)).await?;
+    let element = page.resolve(&args.target, act_deadline.left()).await?;
+    let point = actionable_point(&page, &element, args.at, args.force, act_deadline.left()).await?;
     let watch = cx.watch(&browser).await;
     let mark = page.mark();
     reach(&page, &element, point, args.force).await?;
@@ -297,19 +315,21 @@ pub async fn click(cx: &mut Cx<'_>, args: ClickArgs) -> Result<()> {
         _ => "clicked",
     };
     cx.say(format!("{verb} {}", element.label));
-    after(cx, &browser, &page, &mark, watch, args.diff).await
+    after_with(cx, &browser, &page, &mark, watch, args.diff, cmd_deadline.left()).await
 }
 
 pub async fn hover(cx: &mut Cx<'_>, args: TargetArg) -> Result<()> {
+    let cmd_deadline = crate::page::Deadline::after(cx.timeout);
+    let act_deadline = crate::page::Deadline::after(action_timeout(cx));
     let page = cx.page().await?;
     let browser = cx.browser().await?;
-    let element = page.resolve(&args.target, action_timeout(cx)).await?;
-    let point = actionable_point(&page, &element, None, false, action_timeout(cx)).await?;
+    let element = page.resolve(&args.target, act_deadline.left()).await?;
+    let point = actionable_point(&page, &element, None, false, act_deadline.left()).await?;
     let watch = cx.watch(&browser).await;
     let mark = page.mark();
     reach(&page, &element, point, false).await?.taken().await?;
     cx.say(format!("hovering {}", element.label));
-    after(cx, &browser, &page, &mark, watch, false).await
+    after_with(cx, &browser, &page, &mark, watch, false, cmd_deadline.left()).await
 }
 
 pub async fn focus(cx: &mut Cx<'_>, args: TargetArg) -> Result<()> {
@@ -341,10 +361,13 @@ async fn focus_element(page: &Page, element: &Element, before_keys: bool) -> Res
     Ok(())
 }
 
-/// Reads an editable element's text the way a user sees it.
+/// Reads an editable element's text the way a user sees it, retargeting labels to their field.
 const READ_VALUE: &str = "function(e) { \
-    if (e.isContentEditable) return e.innerText.replace(/\\n$/, ''); \
-    return 'value' in e ? String(e.value) : e.textContent; }";
+    const t = this.retarget(e, 'follow-label') || e; \
+    const secret = t instanceof HTMLInputElement && t.type.toLowerCase() === 'password'; \
+    const value = t.isContentEditable ? t.innerText.replace(/\\n$/, '') \
+      : ('value' in t ? String(t.value) : t.textContent); \
+    return {value, secret}; }";
 
 /// What kind of field `fill` has: `single` (one line), `multi`, or `value` for the input types
 /// whose value is set rather than typed, or why it cannot be filled.
@@ -393,9 +416,10 @@ pub async fn fill(cx: &mut Cx<'_>, args: FillArgs) -> Result<()> {
         Some("needsinput") => input::insert_text(&page, &text).await?,
         other => bail!("{} could not be filled: {}", element.label, other.unwrap_or("unknown error")),
     }
-    let value = page.call(&element.world, READ_VALUE, &[Arg::Object(&element.object)]).await?;
-    let value = value.as_str().unwrap_or_default();
-    if value == text {
+    let read = page.call(&element.world, READ_VALUE, &[Arg::Object(&element.object)]).await?;
+    let value = read["value"].as_str().unwrap_or_default();
+    let is_secret = args.secret || read["secret"].as_bool() == Some(true);
+    if value == text || is_secret {
         cx.say(format!("filled {}", element.label));
     } else {
         // Masks and formatters legitimately rewrite input; show the result instead of failing.
@@ -457,9 +481,11 @@ pub async fn press(cx: &mut Cx<'_>, args: PressArgs) -> Result<()> {
 }
 
 pub async fn set_checked(cx: &mut Cx<'_>, args: TargetArg, checked: bool) -> Result<()> {
+    let cmd_deadline = crate::page::Deadline::after(cx.timeout);
+    let act_deadline = crate::page::Deadline::after(action_timeout(cx));
     let page = cx.page().await?;
     let browser = cx.browser().await?;
-    let element = page.resolve(&args.target, action_timeout(cx)).await?;
+    let element = page.resolve(&args.target, act_deadline.left()).await?;
     let state = |page: Arc<Page>, element: Element| async move {
         let value = page
             .call(
@@ -478,7 +504,7 @@ pub async fn set_checked(cx: &mut Cx<'_>, args: TargetArg, checked: bool) -> Res
         cx.say(format!("{} was already {verb}", element.label));
         return Ok(());
     }
-    let point = actionable_point(&page, &element, None, false, action_timeout(cx)).await?;
+    let point = actionable_point(&page, &element, None, false, act_deadline.left()).await?;
     let watch = cx.watch(&browser).await;
     let mark = page.mark();
     reach(&page, &element, point, false).await?;
@@ -487,7 +513,7 @@ pub async fn set_checked(cx: &mut Cx<'_>, args: TargetArg, checked: bool) -> Res
         bail!("clicking {} did not make it {verb}", element.label);
     }
     cx.say(format!("{verb} {}", element.label));
-    after(cx, &browser, &page, &mark, watch, false).await
+    after_with(cx, &browser, &page, &mark, watch, false, cmd_deadline.left()).await
 }
 
 /// `[selected index, index of the option to choose, option count]` of a single-choice select,

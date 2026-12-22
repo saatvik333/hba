@@ -60,9 +60,10 @@ pub async fn history(cx: &mut Cx<'_>, delta: i64) -> Result<()> {
     let Some(entry) = usize::try_from(index).ok().and_then(|i| history.entries.get(i)) else {
         bail!("no {} history entry", if delta < 0 { "previous" } else { "next" });
     };
+    cx.config()?.domain_policy().check_url(&entry.url)?;
     let mark = page.mark();
     let go = page.guarded(page.cdp.send("Page.navigateToHistoryEntry", json!({"entryId": entry.id}), Some(&session)));
-    page.heading_to(&entry.url, go).await?;
+    page.heading_to_history(&entry.url, go).await?;
     let deadline = Deadline::after(cx.timeout);
     let mut signals = page.subscribe();
     let started = || page.navigations() != mark.navigations || page.state_pending().is_some();
@@ -85,6 +86,7 @@ pub async fn history(cx: &mut Cx<'_>, delta: i64) -> Result<()> {
 
 pub async fn reload(cx: &mut Cx<'_>, args: ReloadArgs) -> Result<()> {
     let page = cx.page().await?;
+    cx.config()?.domain_policy().check_url(&page.url())?;
     let session = page.session()?;
     let deadline = Deadline::after(cx.timeout);
     let mark = page.mark();

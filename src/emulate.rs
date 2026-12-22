@@ -617,7 +617,9 @@ async fn permit_location(browser: &Browser, page: &Page, next: &State, origin: O
         return Ok(());
     }
     match origin {
-        Some(origin) => crate::storage::grant(page, &[json!({"name": "geolocation"})], &origin, Holder::Location).await,
+        Some(origin) => {
+            crate::storage::grant(browser, page, &[json!({"name": "geolocation"})], &origin, Holder::Location).await
+        }
         None => Ok(()),
     }
 }

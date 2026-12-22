@@ -494,11 +494,13 @@ async fn take(page: &Page, request: &Request<'_>) -> Result<(Vec<u8>, usize)> {
     if hidden && beyond {
         bail!(NOT_SHOWN);
     }
+    let deadline = crate::page::Deadline::after(request.timeout);
     if beyond && shown.is_none() {
         // Whether this tab's window is drawn is not known (several Helium windows, or no niri),
         // and a capture beyond the viewport would wait the whole timeout for a surface that is
         // not drawn, so a viewport capture checks first.
-        surface(page, &session, &glance(), ASK_AGAIN, SURFACE_WAIT, doc_hidden).await.context(NOT_SHOWN)?;
+        let wait = SURFACE_WAIT.min(deadline.left());
+        surface(page, &session, &glance(), ASK_AGAIN, wait, doc_hidden).await.context(NOT_SHOWN)?;
     }
     let annotate = !request.labels.is_empty();
     let wanted = Rect { x: clip.x - visual.page_x, y: clip.y - visual.page_y, width: clip.width, height: clip.height };
@@ -514,7 +516,7 @@ async fn take(page: &Page, request: &Request<'_>) -> Result<(Vec<u8>, usize)> {
         if format == Format::Jpeg {
             params["quality"] = json!(request.quality);
         }
-        let data = capture_beyond(page, &world, &session, &params, &size, request.timeout).await?;
+        let data = capture_beyond(page, &world, &session, &params, &size, deadline.left()).await?;
         if !annotate {
             return Ok((decode(&data)?, 0));
         }
@@ -522,27 +524,18 @@ async fn take(page: &Page, request: &Request<'_>) -> Result<(Vec<u8>, usize)> {
         let whole = Rect { x: 0.0, y: 0.0, width: f64::from(size.0), height: f64::from(size.1) };
         (data, Crop { source: whole, shown: wanted, width: size.0, height: size.1 })
     } else {
-        // The whole view, cut out here: for a clipped capture Chromium resizes the view to the
-        // clip and back, which can leave the page without its scrollbar.
-        let surfaced = if hidden {
-            None
-        } else {
-            let plain = json!({"format": "png", "optimizeForSpeed": true});
-            let raw = surface(page, &session, &plain, ASK_AGAIN, SURFACE_WAIT, doc_hidden).await.ok();
-            // With device metrics emulated, Chromium still resizes the view for any capture.
-            if page.emulation.lock().expect("emulation lock").emulates_metrics() {
-                relayout(page, &world, &size).await;
-            }
-            raw.as_deref().map(captured).transpose()?
-        };
-        let view = if let Some(view) = surfaced {
-            view
-        } else {
-            // Hidden in a way niri did not report, or no niri.
-            let visible = (visual.client_width * ratio, visual.client_height * ratio);
-            let whole = (view_width * ratio, view_height * ratio);
-            grab_view(page, &session, visible, whole, request.timeout).await?
-        };
+        let view = capture_viewport(
+            page,
+            &world,
+            &session,
+            &size,
+            hidden,
+            doc_hidden,
+            (visual.client_width * ratio, visual.client_height * ratio),
+            (view_width * ratio, view_height * ratio),
+            deadline,
+        )
+        .await?;
         let size = png_size(&view).context("the capture is not a PNG")?;
         (view, crop(size, view_width, wanted))
     };
@@ -553,6 +546,50 @@ async fn take(page: &Page, request: &Request<'_>) -> Result<(Vec<u8>, usize)> {
     let labelled = boxes.len();
     let rendered = render(page, &world, image, &cut, boxes, request).await?;
     Ok((decode(&rendered)?, labelled))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn capture_viewport(
+    page: &Page,
+    world: &World,
+    session: &str,
+    size: &Value,
+    hidden: bool,
+    doc_hidden: bool,
+    visible: (f64, f64),
+    whole: (f64, f64),
+    deadline: crate::page::Deadline,
+) -> Result<String> {
+    // The whole view, cut out here: for a clipped capture Chromium resizes the view to the
+    // clip and back, which can leave the page without its scrollbar.
+    let surfaced = if hidden {
+        None
+    } else {
+        let plain = json!({"format": "png", "optimizeForSpeed": true});
+        let wait = SURFACE_WAIT.min(deadline.left());
+        let raw = match surface(page, session, &plain, ASK_AGAIN, wait, doc_hidden).await {
+            Ok(raw) => Some(raw),
+            Err(error)
+                if page.is_live()
+                    && page.dialog().is_none()
+                    && error.to_string().to_ascii_lowercase().contains("timed out") =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        // With device metrics emulated, Chromium still resizes the view for any capture.
+        if page.emulation.lock().expect("emulation lock").emulates_metrics() {
+            relayout(page, world, size).await;
+        }
+        raw.as_deref().map(captured).transpose()?
+    };
+    if let Some(view) = surfaced {
+        Ok(view)
+    } else {
+        // Hidden in a way niri did not report, or no niri.
+        grab_view(page, session, visible, whole, deadline.left()).await
+    }
 }
 
 /// A capture beyond the viewport with `params`. It resizes the page while it runs, so the page

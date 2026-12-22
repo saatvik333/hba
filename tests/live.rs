@@ -26,6 +26,11 @@ impl Rig {
         for dir in ["profile/Default", "runtime", "config", "data", "downloads"] {
             fs::create_dir_all(root.join(dir)).expect("create test directories");
         }
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(root.join("runtime"), fs::Permissions::from_mode(0o700))
+                .expect("chmod test runtime dir");
+        }
         // Downloads stay inside the rig instead of the user's download folder.
         let preferences = format!(
             r#"{{"download": {{"default_directory": "{}", "prompt_for_download": false}}}}"#,
@@ -88,7 +93,12 @@ impl Rig {
 
     /// Like `raw`, with more variables for the daemon (a daemon with other variables is replaced).
     fn raw_with(&self, session: &str, args: &[&str], vars: &[(&str, &str)]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_hba"))
+        self.raw_in(session, args, None, vars)
+    }
+
+    fn raw_in(&self, session: &str, args: &[&str], cwd: Option<&Path>, vars: &[(&str, &str)]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hba"));
+        command
             .args(["-s", session])
             .args(args)
             .env("HBA_USER_DATA_DIR", self.root.join("profile"))
@@ -110,10 +120,13 @@ impl Rig {
             .env_remove("HBA_SESSION")
             .env_remove("HBA_PROFILE")
             .env_remove("HBA_CDP")
+            .env_remove("HBA_AI_BIN")
             .envs(vars.iter().copied())
-            .stdin(Stdio::null())
-            .output()
-            .expect("run hba")
+            .stdin(Stdio::null());
+        if let Some(dir) = cwd {
+            command.current_dir(dir);
+        }
+        command.output().expect("run hba")
     }
 
     /// Waits until the daemon log has a line containing every one of `parts`.
@@ -1255,18 +1268,12 @@ fn read_compact_diff_and_guardrails(rig: &Rig) {
     assert!(diff_json["changed"].as_u64().unwrap_or(0) > 0, "{diffed}");
     // fill --env resolves secret client-side.
     rig.ok(s, &["open", &rig.url("index.html")]);
-    let out = Command::new(env!("CARGO_BIN_EXE_hba"))
-        .args(["-s", s, "fill", "internal:label=\"User\"", "--env", "HBA_LIVE_SECRET"])
-        .env("HBA_LIVE_SECRET", "top-secret-42")
-        .env("HBA_USER_DATA_DIR", rig.root.join("profile"))
-        .env("XDG_RUNTIME_DIR", rig.root.join("runtime"))
-        .env("XDG_CONFIG_HOME", rig.root.join("config"))
-        .env("XDG_DATA_HOME", rig.root.join("data"))
-        .env("HBA_LAUNCHER", rig.root.join("launcher-must-not-run"))
-        .env("HBA_TRACE", "1")
-        .stdin(Stdio::null())
-        .output()
-        .expect("fill --env");
+    let out = rig.raw_in(
+        s,
+        &["fill", "internal:label=\"User\"", "--env", "HBA_LIVE_SECRET"],
+        None,
+        &[("HBA_LIVE_SECRET", "top-secret-42")],
+    );
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(rig.ok(s, &["get", "value", "internal:label=\"User\""]).trim(), "top-secret-42");
     // Chained dialogs (confirm -> prompt).
@@ -1291,18 +1298,47 @@ fn read_compact_diff_and_guardrails(rig: &Rig) {
     let subdir = rig.root.join("profile");
     let su = "upload-rel";
     rig.ok(su, &["open", &rig.url("media-upload.html")]);
-    let up = Command::new(env!("CARGO_BIN_EXE_hba"))
-        .args(["-s", su, "upload", "#file", "../downloads/note.txt"])
-        .current_dir(&subdir)
-        .env("HBA_USER_DATA_DIR", rig.root.join("profile"))
-        .env("XDG_RUNTIME_DIR", rig.root.join("runtime"))
-        .env("XDG_CONFIG_HOME", rig.root.join("config"))
-        .env("XDG_DATA_HOME", rig.root.join("data"))
-        .env("HBA_LAUNCHER", rig.root.join("launcher-must-not-run"))
-        .env("HBA_TRACE", "1")
-        .stdin(Stdio::null())
-        .output()
-        .expect("upload relative");
+    let up = rig.raw_in(su, &["upload", "#file", "../downloads/note.txt"], Some(&subdir), &[]);
     assert!(up.status.success(), "{}{}", String::from_utf8_lossy(&up.stdout), String::from_utf8_lossy(&up.stderr));
     rig.ok(su, &["close"]);
+    // Domain policy blocks both 302 redirects and in-page link clicks to disallowed hosts.
+    check_domain_policy_live(rig);
+}
+
+fn check_domain_policy_live(rig: &Rig) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect server");
+    let addr = listener.local_addr().expect("redirect addr");
+    let server = thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        for stream in listener.incoming().take(4).flatten() {
+            let mut stream = stream;
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let resp = if req.starts_with("GET /redir ") {
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://localhost:{}/blocked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    addr.port()
+                )
+            } else {
+                let body = format!("<!doctype html><a id=ext href='http://localhost:{}/blocked'>Go</a>", addr.port());
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    let sp = "policy";
+    let policy_vars = [("HBA_BLOCKED_DOMAINS", "localhost")];
+    rig.ok_with(sp, &["open", &format!("http://127.0.0.1:{}/home", addr.port())], &policy_vars);
+    let redir = rig.raw_with(sp, &["open", &format!("http://127.0.0.1:{}/redir", addr.port())], &policy_vars);
+    assert!(!redir.status.success(), "redirect to blocked host must fail: {}", String::from_utf8_lossy(&redir.stdout));
+    rig.ok_with(sp, &["open", &format!("http://127.0.0.1:{}/home", addr.port())], &policy_vars);
+    let _ = rig.ok_with(sp, &["click", "#ext"], &policy_vars);
+    let current = rig.ok_with(sp, &["get", "url"], &policy_vars);
+    assert!(current.contains("127.0.0.1"), "click must not navigate to blocked host, got {current}");
+    rig.ok_with(sp, &["close"], &policy_vars);
+    drop(server);
 }

@@ -206,33 +206,37 @@ impl Page {
         struct Resolved {
             object: RemoteObject,
         }
+        let deadline = crate::page::Deadline::after(timeout);
         let world = self.world(frame).await?;
         let document = self
             .call_handle(&world, "function() { return this.document; }", &[])
             .await?
             .context("the frame has no document")?;
-        let described: Described =
-            self.renderer_call("DOM.describeNode", json!({"objectId": document}), &world.session).await?;
+        let described: Described = self
+            .renderer_call("DOM.describeNode", json!({"objectId": document}), &world.session)
+            .await
+            .map_err(navigated)?;
         let resolved: Resolved = self
             .renderer_call(
                 "DOM.resolveNode",
                 json!({"backendNodeId": described.node.backend_node_id, "objectGroup": "hba"}),
                 &world.session,
             )
-            .await?;
+            .await
+            .map_err(navigated)?;
         let object = resolved.object.object_id.context("the frame document is gone")?;
         let mut failure = String::new();
         for form in frame_functions(code) {
             let params = json!({"objectId": object, "functionDeclaration": form, "returnByValue": false,
                                 "awaitPromise": false, "userGesture": true, "objectGroup": "hba"});
             let raw = self
-                .guarded(self.cdp.raw_within("Runtime.callFunctionOn", params, Some(&world.session), timeout))
+                .guarded(self.cdp.raw_within("Runtime.callFunctionOn", params, Some(&world.session), deadline.left()))
                 .await
                 .map_err(navigated)?;
             let evaluated: Evaluated =
                 serde_json::from_str(raw.get()).context("decoding the Runtime.callFunctionOn result")?;
             let Some(details) = evaluated.exception_details else {
-                let value = value_of(&self.cdp, &world.session, evaluated.result, timeout);
+                let value = value_of(&self.cdp, &world.session, evaluated.result, deadline);
                 return self.guarded(value).await.map_err(navigated);
             };
             failure = details.message();
@@ -423,16 +427,17 @@ pub async fn evaluate_on(
     user_gesture: bool,
     timeout: Duration,
 ) -> Result<Value> {
+    let deadline = crate::page::Deadline::after(timeout);
     let mut params = json!({"expression": code, "returnByValue": false, "awaitPromise": true, "replMode": true,
                             "userGesture": user_gesture, "allowUnsafeEvalBlockedByCSP": true, "objectGroup": "hba"});
     if let Some(context) = context {
         params["contextId"] = json!(context);
     }
-    let evaluated = runtime_call(cdp, "Runtime.evaluate", &params, session, timeout).await?;
+    let evaluated = runtime_call(cdp, "Runtime.evaluate", &params, session, deadline.left()).await?;
     if let Some(details) = evaluated.exception_details {
         bail!("{}", details.message());
     }
-    value_of(cdp, session, evaluated.result, timeout).await
+    value_of(cdp, session, evaluated.result, deadline).await
 }
 
 async fn runtime_call(cdp: &Cdp, method: &str, params: &Value, session: &str, timeout: Duration) -> Result<Evaluated> {
@@ -441,17 +446,17 @@ async fn runtime_call(cdp: &Cdp, method: &str, params: &Value, session: &str, ti
 }
 
 /// Turns a remote result into JSON, awaiting promises.
-async fn value_of(cdp: &Cdp, session: &str, object: RemoteObject, timeout: Duration) -> Result<Value> {
+async fn value_of(cdp: &Cdp, session: &str, object: RemoteObject, deadline: crate::page::Deadline) -> Result<Value> {
     let Some(id) = object.object_id.clone() else { return Ok(remote_value(object)) };
     let outcome = match object.subtype.as_deref() {
         Some("promise") => {
             let params = json!({"promiseObjectId": id});
-            match runtime_call(cdp, "Runtime.awaitPromise", &params, session, timeout).await {
+            match runtime_call(cdp, "Runtime.awaitPromise", &params, session, deadline.left()).await {
                 Ok(awaited) => {
                     if let Some(details) = awaited.exception_details {
                         Err(anyhow::anyhow!("{}", details.message()))
                     } else {
-                        Box::pin(value_of(cdp, session, awaited.result, timeout)).await
+                        Box::pin(value_of(cdp, session, awaited.result, deadline)).await
                     }
                 }
                 Err(error) => Err(error),
@@ -460,7 +465,7 @@ async fn value_of(cdp: &Cdp, session: &str, object: RemoteObject, timeout: Durat
         None | Some("array") if object.kind == "object" => {
             let params =
                 json!({"objectId": id, "functionDeclaration": "function() { return this; }", "returnByValue": true});
-            match runtime_call(cdp, "Runtime.callFunctionOn", &params, session, timeout).await {
+            match runtime_call(cdp, "Runtime.callFunctionOn", &params, session, deadline.left()).await {
                 Ok(evaluated) if evaluated.exception_details.is_none() => Ok(remote_value(evaluated.result)),
                 _ => Ok(object.description.map_or(Value::Null, Value::String)),
             }

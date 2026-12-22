@@ -42,13 +42,26 @@ pub async fn snap(cx: &mut Cx<'_>, args: SnapArgs) -> Result<()> {
     )
 }
 
+#[derive(Debug)]
+struct SubtreeMissing(String);
+
+impl std::fmt::Display for SubtreeMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} is not in the snapshot", self.0)
+    }
+}
+
+impl std::error::Error for SubtreeMissing {}
+
 /// After an action, what changed since the tab's last snapshot, taken the same way again.
 pub async fn snap_diff(cx: &mut Cx<'_>, page: &Arc<Page>) -> Result<()> {
     let (options, scope) = page.last_snapshot().map(|seen| (seen.options, seen.scope)).unwrap_or_default();
     let text = match snapshot_text(page, options.clone(), scope.as_deref(), true, cx.timeout).await {
         Ok(text) => text,
         // The action removed the subtree the last snapshot showed.
-        Err(_) if scope.is_some() => snapshot_text(page, options, None, true, cx.timeout).await?,
+        Err(error) if scope.is_some() && error.downcast_ref::<SubtreeMissing>().is_some() => {
+            snapshot_text(page, options, None, true, cx.timeout).await?
+        }
         Err(error) => return Err(error),
     };
     emit_untrusted_budgeted(
@@ -79,7 +92,7 @@ async fn snapshot_text(
                 Some((_, reference)) => reference,
                 None => ref_of(page, scope, timeout).await?,
             };
-            tree = snapshot::subtree(tree, &reference).with_context(|| format!("{scope} is not in the snapshot"))?;
+            tree = snapshot::subtree(tree, &reference).ok_or_else(|| SubtreeMissing(scope.to_owned()))?;
             Some(reference)
         }
         None => None,
@@ -418,7 +431,10 @@ pub async fn get(cx: &mut Cx<'_>, args: GetArgs) -> Result<()> {
         Value::Null => cx.say("(none)"),
         Value::String(text) => {
             let text = crate::output::render_value(&Value::String(text), args.max);
-            if matches!(args.what, GetWhat::Html | GetWhat::Inner | GetWhat::Value | GetWhat::Attr) {
+            if matches!(
+                args.what,
+                GetWhat::Html | GetWhat::Inner | GetWhat::Value | GetWhat::Attr | GetWhat::Style | GetWhat::Locator
+            ) {
                 cx.say_untrusted(&text, &page.url());
             } else {
                 cx.say(text);

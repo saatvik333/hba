@@ -828,6 +828,8 @@ impl Debugger<'_> {
 
     /// Detaches every session of the extension, keeping its captured console.
     pub async fn release(&self, id: &str) {
+        let gate = self.gate();
+        let _guard = gate.lock().await;
         let sessions = self
             .state()
             .take(|_, attached| attached.extension == id && context_matches(attached.context.as_deref(), self.context));
@@ -838,12 +840,19 @@ impl Debugger<'_> {
 
     /// Detaches every session of the extension and drops its captured console.
     pub async fn forget(&self, id: &str) {
+        let gate = self.gate();
+        let _guard = gate.lock().await;
         {
             let mut state = self.state();
             state.logs.remove(&log_key(self.context, id));
             state.logs.remove(&(None, id.to_owned()));
         }
-        self.release(id).await;
+        let sessions = self
+            .state()
+            .take(|_, attached| attached.extension == id && context_matches(attached.context.as_deref(), self.context));
+        for session in sessions {
+            detach(&self.browser.cdp, &session).await;
+        }
     }
 }
 

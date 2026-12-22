@@ -94,7 +94,17 @@ impl Reply {
 pub fn runtime_dir() -> io::Result<PathBuf> {
     let uid = fs::metadata("/proc/self")?.uid();
     let base = match env::var_os("XDG_RUNTIME_DIR") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        Some(dir) if !dir.is_empty() => {
+            let base = PathBuf::from(dir);
+            let meta = fs::symlink_metadata(&base)?;
+            if !meta.is_dir() || meta.uid() != uid || meta.permissions().mode() & 0o077 != 0 {
+                return Err(io::Error::other(format!(
+                    "XDG_RUNTIME_DIR {} must be a directory owned by you with mode 0700",
+                    base.display()
+                )));
+            }
+            base
+        }
         _ => {
             // A shared temporary directory: another user could have created the path first.
             let base = env::temp_dir().join(format!("hba-{uid}"));

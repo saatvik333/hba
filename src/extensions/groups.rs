@@ -119,9 +119,12 @@ pub async fn add(
         if held.contains(&tab.target_id)
             && tab.browser_context_id.as_deref() == Some(context.as_str())
             && tab.embedder_data.as_ref().and_then(|s| s.group.as_ref()).is_some()
-            && let Ok(Some(page)) = page_target(browser, &tab.target_id).await
         {
-            kept.push(page);
+            match page_target(browser, &tab.target_id).await {
+                Ok(Some(page)) => kept.push(page),
+                Ok(None) => return Ok(None),
+                Err(error) => return Err(error).context("resolving held tab target before sweeping groups"),
+            }
         }
     }
     call(browser, &worker, &[("sweep", &kept), ("group", pages)]).await.context("grouping the tab")?;

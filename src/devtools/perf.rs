@@ -338,10 +338,13 @@ async fn trace_stop(cx: &mut Cx<'_>, page: &Arc<Page>, path: Option<&Path>) -> R
             }
         }
         match saved {
-            Ok(written) => {
-                std::fs::rename(&tmp_path, &saved_to).with_context(|| format!("writing {}", saved_to.display()))?;
-                Ok(written)
-            }
+            Ok(written) => match std::fs::rename(&tmp_path, &saved_to) {
+                Ok(()) => Ok(written),
+                Err(error) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    Err(error).with_context(|| format!("writing {}", saved_to.display()))
+                }
+            },
             Err(error) => {
                 let _ = std::fs::remove_file(&tmp_path);
                 Err(error)
@@ -628,7 +631,10 @@ async fn snapshot(
         let _ = std::fs::remove_file(&tmp);
         return Err(error);
     }
-    std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))?;
+    if let Err(error) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error).with_context(|| format!("writing {}", path.display()));
+    }
     Ok((sink.written, sink.nodes))
 }
 

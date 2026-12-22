@@ -28,7 +28,12 @@
           await chrome.tabs.group({ groupId: existing.id, tabIds: [tabId] });
         } else {
           const groupId = await chrome.tabs.group({ createProperties: { windowId: tab.windowId }, tabIds: [tabId] });
-          await chrome.tabGroups.update(groupId, { title });
+          try {
+            await chrome.tabGroups.update(groupId, { title });
+          } catch (error) {
+            await chrome.tabs.ungroup([tabId]).catch(() => {});
+            throw error;
+          }
         }
         moved += 1;
       } catch {

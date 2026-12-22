@@ -34,6 +34,7 @@ pub async fn console(cx: &mut Cx<'_>, args: ConsoleArgs) -> Result<()> {
         };
         if let Err(error) = crate::console::apply(&page).await {
             page.console.lock().expect("console lock").capture = previous;
+            crate::console::reconsider(&page);
             return Err(error);
         }
         if args.off {

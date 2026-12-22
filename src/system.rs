@@ -30,6 +30,7 @@ pub async fn browser(cx: &mut Cx<'_>, op: BrowserOp) -> Result<()> {
 
 /// Quits the browser and relaunches every profile that was open, restoring their tabs.
 async fn restart(cx: &mut Cx<'_>) -> Result<()> {
+    let _restart_guard = cx.hub.restart_gate.lock().await;
     let config = cx.config()?;
     let name = config.browser.name();
     let browser = cx.browser().await?;
@@ -46,11 +47,13 @@ async fn restart(cx: &mut Cx<'_>) -> Result<()> {
     }
     let count = dirs.len();
     let deadline = tokio::time::Instant::now() + cx.timeout;
-    // A task of its own: a client that hangs up cancels the command, which must not leave the
-    // browser quit.
-    tokio::spawn(relaunch(browser.cdp.clone(), config, pid, dirs, deadline))
-        .await
-        .with_context(|| format!("restarting {name}"))??;
+    // Tracked by the daemon so shutdown waits for it, while client hangup won't leave the browser quit.
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(async move {
+        let _ = done_tx.send(relaunch(browser.cdp.clone(), config, pid, dirs, deadline).await);
+    });
+    cx.hub.track_background(handle);
+    done_rx.await.with_context(|| format!("restarting {name}"))??;
     let browser = cx.browser().await?;
     cx.say(format!("restarted {} with {}", browser.product, crate::output::count(count, "profile")));
     Ok(())
@@ -214,13 +217,16 @@ pub async fn doctor(cx: &mut Cx<'_>) -> Result<()> {
     }
     match found {
         Ok(found) => {
-            let owner = found.pid.map(|pid| format!(", owned by {name} pid {pid}")).unwrap_or_default();
-            let mode = match (found.approval, found.pid) {
-                (true, _) => format!("; approval mode: {name} asks you to allow each new connection"),
-                (false, Some(_)) => "; --remote-debugging-port, no approval needed".to_owned(),
-                (false, None) => String::new(),
-            };
-            cx.say(format!("✓ endpoint verified: loopback only{owner}{mode}"));
+            if let Some(pid) = found.pid {
+                let mode = if found.approval {
+                    format!("; approval mode: {name} asks you to allow each new connection")
+                } else {
+                    "; --remote-debugging-port, no approval needed".to_owned()
+                };
+                cx.say(format!("✓ endpoint verified: loopback only, owned by {name} pid {pid}{mode}"));
+            } else {
+                cx.say("! endpoint unverified: loopback URL from HBA_CDP (process owner not checked)");
+            }
             match cx.browser().await {
                 Ok(browser) => cx.say(format!("✓ connected: {}", browser.product)),
                 Err(error) => cx.say(format!("✗ connect: {error:#}")),

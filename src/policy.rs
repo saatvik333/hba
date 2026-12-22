@@ -285,10 +285,20 @@ fn domain_matches(host: &str, pattern: &str) -> bool {
 }
 
 /// Wraps untrusted page-derived text in random-nonce boundary markers so models can separate
-/// data from instructions.
+/// data from instructions. Uses 128 bits from `/dev/urandom` (falling back to `fastrand`) and
+/// guarantees the nonce does not appear inside `text` or `source`.
 pub fn wrap_untrusted(text: &str, source: &str) -> String {
-    let nonce = format!("{:012x}", fastrand::u64(..) & 0xffff_ffff_ffff);
-    let safe_source: String = source.chars().filter(|c| !matches!(c, '"' | '\r' | '\n')).take(200).collect();
+    let safe_source: String = source
+        .chars()
+        .filter(|c| !matches!(c, '"' | '<' | '>' | '\r' | '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}') && *c >= ' ')
+        .take(200)
+        .collect();
+    let nonce = loop {
+        let candidate = csprng_hex_16();
+        if !text.contains(&candidate) && !safe_source.contains(&candidate) {
+            break candidate;
+        }
+    };
     let mut out = String::with_capacity(text.len() + safe_source.len() + 128);
     let _ = writeln!(out, "<<<HBA_UNTRUSTED_CONTENT_{nonce} source=\"{safe_source}\">>>");
     out.push_str(text);
@@ -296,6 +306,21 @@ pub fn wrap_untrusted(text: &str, source: &str) -> String {
         out.push('\n');
     }
     let _ = write!(out, "<<<END_HBA_UNTRUSTED_CONTENT_{nonce}>>>");
+    out
+}
+
+fn csprng_hex_16() -> String {
+    use std::io::Read as _;
+    let mut buf = [0u8; 16];
+    let filled = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut buf)).is_ok();
+    if !filled {
+        buf[..8].copy_from_slice(&fastrand::u64(..).to_ne_bytes());
+        buf[8..].copy_from_slice(&fastrand::u64(..).to_ne_bytes());
+    }
+    let mut out = String::with_capacity(32);
+    for b in buf {
+        let _ = write!(out, "{b:02x}");
+    }
     out
 }
 

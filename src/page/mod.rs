@@ -653,6 +653,9 @@ impl Page {
     /// Runs a future of protocol calls that need the page's renderer, failing fast if a dialog
     /// blocks the page: the renderer answers nothing until the dialog is closed.
     pub(crate) async fn guarded<T>(&self, future: impl Future<Output = Result<T>>) -> Result<T> {
+        if !self.is_live() {
+            bail!("the tab was closed");
+        }
         if let Some(dialog) = self.dialog() {
             return Err(Self::dialog_error(&dialog));
         }

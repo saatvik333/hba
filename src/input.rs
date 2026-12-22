@@ -163,9 +163,21 @@ pub async fn click(page: &Page, button: MouseButton, count: u8, modifiers: i64, 
         pause(20, 60).await;
     }
     let clicked = clicks(page, button, count, modifiers, human, &mut guard).await;
+    let released_mouse = if let Some((btn, x, y, buttons)) = guard.mouse.take()
+        && page.dialog().is_none()
+    {
+        page.input(
+            "Input.dispatchMouseEvent",
+            json!({"type": "mouseReleased", "x": x, "y": y, "button": btn.cdp(), "buttons": buttons,
+                   "clickCount": 1, "pointerType": "mouse"}),
+        )
+        .await
+    } else {
+        Ok(())
+    };
     let released = if page.dialog().is_none() { release(page, &guard.keys).await } else { Ok(()) };
     guard.disarm();
-    clicked.and(released)
+    clicked.and(released_mouse).and(released)
 }
 
 async fn clicks(
@@ -354,9 +366,13 @@ async fn stroke(page: &Page, held: &[Key], key: &Key, hold_ms: Option<(u64, u64)
         }
         if page.dialog().is_none() {
             let up = key_event(page, key, false, modifiers).await;
-            guard.keys.pop();
+            if up.is_ok() {
+                guard.keys.pop();
+            }
             let rel = release(page, held).await;
-            guard.disarm();
+            if up.is_ok() && rel.is_ok() {
+                guard.disarm();
+            }
             return up.and(rel);
         }
         guard.disarm();

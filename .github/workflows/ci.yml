@@ -29,6 +29,7 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       # The live suite is ignored here and runs in the `live` job.
       - run: cargo test --locked
+      - run: python3 -m py_compile addons/hba-ai/hba-ai && python3 -m unittest discover -s addons/hba-ai -p 'test_*.py'
 
   # `rust-version` in Cargo.toml is a promise: the oldest compiler must keep building the crate.
   msrv:

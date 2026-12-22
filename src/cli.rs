@@ -466,6 +466,10 @@ pub struct FillArgs {
     /// Print a snapshot diff after the page settles
     #[arg(short, long)]
     pub diff: bool,
+    /// Set by the client when text came from `--env` so output avoids echoing secret values.
+    #[arg(skip)]
+    #[serde(default)]
+    pub secret: bool,
 }
 
 #[derive(Debug, Clone, Args, Serialize, Deserialize)]
@@ -485,6 +489,10 @@ pub struct TypeArgs {
     /// Press Enter afterwards
     #[arg(long)]
     pub submit: bool,
+    /// Set by the client when text came from `--env` so output avoids echoing secret values.
+    #[arg(skip)]
+    #[serde(default)]
+    pub secret: bool,
 }
 
 #[derive(Debug, Clone, Args, Serialize, Deserialize)]
@@ -842,7 +850,7 @@ pub enum NetOp {
         /// Rule pattern to remove
         pattern: Option<String>,
     },
-    /// Record a HAR file: start, then stop FILE
+    /// Record a HAR file: start, then stop FILE (note: HAR files contain unredacted cookies and credentials)
     Har {
         #[arg(value_enum)]
         action: StartStop,

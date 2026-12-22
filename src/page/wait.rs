@@ -99,10 +99,18 @@ impl Page {
     /// navigates (the call fails, or the command is cancelled before it), the navigation is no
     /// longer pending and capture follows the current document again.
     pub async fn heading_to<T>(&self, url: &str, start: impl Future<Output = Result<T>>) -> Result<T> {
+        self.heading_to_inner(url, false, start).await
+    }
+
+    pub async fn heading_to_history<T>(&self, url: &str, start: impl Future<Output = Result<T>>) -> Result<T> {
+        self.heading_to_inner(url, true, start).await
+    }
+
+    async fn heading_to_inner<T>(&self, url: &str, history: bool, start: impl Future<Output = Result<T>>) -> Result<T> {
         let starts = {
             let mut state = self.state();
             state.pending = Some(url.to_owned());
-            state.history = false;
+            state.history = history;
             state.starts
         };
         let stay = Undo::new({
@@ -151,7 +159,11 @@ impl Page {
                 self.wait_for(&mut signals, deadline, "the DOMContentLoaded event", || fired("DOMContentLoaded"))
                     .await?;
                 let render = Deadline::after(RENDER_WAIT.min(deadline.left()));
-                let _ = self.wait_for(&mut signals, render, "the load event", || fired("load")).await;
+                if let Err(error) = self.wait_for(&mut signals, render, "the load event", || fired("load")).await
+                    && (!self.is_live() || self.dialog().is_some() || !error.to_string().contains("timed out"))
+                {
+                    return Err(error);
+                }
                 self.quiet(Instant::now(), DOM_QUIET.min(deadline.left())).await;
                 Ok(())
             }
@@ -168,6 +180,9 @@ impl Page {
         mut done: impl FnMut() -> bool,
     ) -> Result<()> {
         loop {
+            if !self.is_live() {
+                bail!("the tab was closed");
+            }
             if done() {
                 return Ok(());
             }
@@ -208,7 +223,7 @@ impl Page {
                 .and_then(Result::ok),
                 _ => None,
             };
-            if self.dialog().is_some() || self.state().starts != starts {
+            if !self.is_live() || self.dialog().is_some() || self.state().starts != starts {
                 return;
             }
             let busy = self.network.lock().expect("network lock").busy_since(since);
@@ -260,7 +275,8 @@ impl Page {
         };
         let ended = || {
             let state = self.state();
-            state.navigations != mark.navigations || state.pending.is_none()
+            let restoring = self.console.lock().expect("console lock").restoring();
+            state.navigations != mark.navigations || (state.pending.is_none() && !restoring)
         };
         let mut signals = self.subscribe();
         // A dialog ends the wait too (as an error); the report names it.

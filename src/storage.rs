@@ -200,7 +200,8 @@ pub enum Holder {
 
 /// Grants `descriptors` to `origin` for `holder`. Each override is recorded before it is made,
 /// so one a cancelled command made is still removed.
-pub async fn grant(page: &Page, descriptors: &[Value], origin: &str, holder: Holder) -> Result<()> {
+pub async fn grant(browser: &Browser, page: &Page, descriptors: &[Value], origin: &str, holder: Holder) -> Result<()> {
+    let _gate = browser.permissions_gate.lock().await;
     let context = browser_context(page).await?;
     let fresh: Vec<&Value> = {
         let mut grants = page.permissions.lock().expect("permissions lock");
@@ -282,7 +283,6 @@ async fn reset_unheld(browser: &Browser, mut contexts: Vec<String>) -> Result<()
         return Ok(());
     }
     let _gate = browser.permissions_gate.lock().await;
-    let pages = browser.pages();
     let mut failure = None;
     for context in contexts {
         if let Err(error) =
@@ -291,6 +291,7 @@ async fn reset_unheld(browser: &Browser, mut contexts: Vec<String>) -> Result<()
             failure.get_or_insert(error);
             continue;
         }
+        let pages = browser.pages();
         let held: Vec<(Value, String)> = pages
             .iter()
             .flat_map(|page| {
@@ -390,6 +391,9 @@ async fn site_cookies(page: &Page, host: &str) -> Result<Vec<Cookie>> {
 }
 
 pub async fn cookies(cx: &mut Cx<'_>, args: CookiesArgs) -> Result<()> {
+    if let Some(url) = args.url.as_deref() {
+        cx.config()?.domain_policy().check_url(url)?;
+    }
     let page = cx.page().await?;
     let (url, host) = cookie_url(&page, args.url.as_deref())?;
     let session = page.session()?;
@@ -745,6 +749,7 @@ async fn load_state(cx: &mut Cx<'_>, page: &Page, host: &str, path: &Path) -> Re
 
 pub async fn perms(cx: &mut Cx<'_>, op: PermsOp) -> Result<()> {
     let page = cx.page().await?;
+    let browser = cx.browser().await?;
     match op {
         PermsOp::Grant { permissions, origin } => {
             let origin = match origin {
@@ -752,8 +757,9 @@ pub async fn perms(cx: &mut Cx<'_>, op: PermsOp) -> Result<()> {
                     .with_context(|| format!("--origin must be an http(s) origin, not {origin:?}"))?,
                 None => web_origin(&page.url()).context("the page has no http(s) origin; pass --origin")?,
             };
+            cx.config()?.domain_policy().check_url(&origin)?;
             let descriptors: Vec<Value> = permissions.iter().flat_map(|name| descriptors(name)).collect();
-            grant(&page, &descriptors, &origin, Holder::Perms).await?;
+            grant(&browser, &page, &descriptors, &origin, Holder::Perms).await?;
             cx.say(format!(
                 "granted {} to {origin} until {} is released",
                 permissions.join(", "),
@@ -761,10 +767,11 @@ pub async fn perms(cx: &mut Cx<'_>, op: PermsOp) -> Result<()> {
             ));
         }
         PermsOp::Reset => {
+            let _gate = browser.permissions_gate.lock().await;
             let context = browser_context(&page).await?;
             page.cdp.send("Browser.resetPermissions", json!({"browserContextId": context}), None).await?;
             // The reset removed the overrides every tab of the profile held.
-            for page in cx.browser().await?.pages() {
+            for page in browser.pages() {
                 page.permissions.lock().expect("permissions lock").list.retain(|grant| grant.context != context);
             }
             cx.say("removed every permission override hba made in this profile");

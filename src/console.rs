@@ -169,6 +169,10 @@ impl Log {
         self.restoring = restoring;
     }
 
+    pub fn restoring(&self) -> bool {
+        self.restoring
+    }
+
     /// What the current document logged until now was captured: capture goes off for it, or
     /// the tab leaves it.
     fn mark_captured(&mut self) {
@@ -306,6 +310,9 @@ pub fn reconsider(page: &Page) {
 ///
 /// Decides at once and starts the work in a task, so the latest decision wins.
 fn switch(page: &Page) -> Result<Option<JoinHandle<Result<()>>>> {
+    if !page.is_live() {
+        return Ok(None);
+    }
     let (url, pending) = page.urls();
     let target = page.page_target();
     let mut log = page.console.lock().expect("console lock");
