@@ -1,0 +1,645 @@
+#!/usr/bin/env python3
+"""Optional Gemini add-on for hba: compression (gemini-4-helium) & gating (gemini-decision-2)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+
+FREE_TIER_MODELS = {
+    "gemini-4-helium",
+    "gemini-helium",
+    "gemini-4-hydrogen",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-decision-2",
+    "gemini-decision-1",
+    "gemma-4-26b-a4b-it",
+    "gemma-4-31b-it",
+}
+
+DEFAULT_COMPRESS_MODEL = "gemini-4-helium"
+DEFAULT_DECIDE_MODEL = "gemini-decision-2"
+DEFAULT_FALLBACK_MODELS = [
+    "gemini-4-helium",
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-4-hydrogen",
+]
+NO_MINIMAL_THINKING_MODELS = {"gemini-4-hydrogen"}
+
+INSTALL_CLI_CMD = (
+    "curl -fsSL https://raw.githubusercontent.com/google-gemini/gemini-api-cli/main/scripts/install.sh | bash"
+)
+
+STATIC_EXT_RE = re.compile(
+    r"\.(?:js|mjs|cjs|css|png|jpe?g|gif|svg|webp|woff2?|ttf|eot|ico|map)(?:[?#\s]|$)",
+    re.IGNORECASE,
+)
+STATIC_HOST_RE = re.compile(
+    r"(?:fonts\.googleapis\.com|fonts\.gstatic\.com|doubleclick\.net|googlesyndication\.com)",
+    re.IGNORECASE,
+)
+OK_STATUS_RE = re.compile(r"\b(?:200|204|304)\b")
+TRUNCATION_LINE_RE = re.compile(r"^…\s*\d+\s+earlier requests\b", re.IGNORECASE)
+
+DEFAULT_GATE_QUESTIONS = {
+    "loaded": {
+        "type": "noul",
+        "instructions": "Has the main page content finished loading (not a spinner, blank screen, or skeleton)?",
+    },
+    "has_error": {
+        "type": "noul",
+        "instructions": "Does the page show an error message, 4xx/5xx error, or crash state?",
+    },
+    "needs_login": {
+        "type": "noul",
+        "instructions": "Is the page blocked behind a login or sign-in prompt?",
+    },
+    "has_captcha": {
+        "type": "noul",
+        "instructions": "Is the page showing a CAPTCHA, bot check, or human verification challenge?",
+    },
+}
+
+
+def prog_name() -> str:
+    return "hba ai" if os.environ.get("HBA_BIN") else "hba-ai"
+
+
+def config_path() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".config"
+    return base / "hba" / "ai.toml"
+
+
+def load_config() -> dict:
+    cfg = {
+        "tier": "free",
+        "model": DEFAULT_COMPRESS_MODEL,
+        "decide_model": DEFAULT_DECIDE_MODEL,
+        "fallback_models": list(DEFAULT_FALLBACK_MODELS),
+    }
+    path = config_path()
+    if path.is_file():
+        try:
+            with path.open("rb") as fh:
+                data = tomllib.load(fh)
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            print(f"{prog_name()}: invalid config {path}: {exc}", file=sys.stderr)
+            sys.exit(2)
+        if "tier" in data:
+            tier = str(data["tier"]).strip().lower()
+            if tier not in ("free", "paid"):
+                print(
+                    f"{prog_name()}: invalid tier '{tier}' in {path} (expected 'free' or 'paid')",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+            cfg["tier"] = tier
+        if data.get("model"):
+            cfg["model"] = str(data["model"]).strip()
+        if data.get("decide_model"):
+            cfg["decide_model"] = str(data["decide_model"]).strip()
+        if isinstance(data.get("fallback_models"), list) and data["fallback_models"]:
+            cfg["fallback_models"] = [str(m).strip() for m in data["fallback_models"] if str(m).strip()]
+    if os.environ.get("HBA_AI_TIER"):
+        env_tier = os.environ["HBA_AI_TIER"].strip().lower()
+        if env_tier not in ("free", "paid"):
+            print(
+                f"{prog_name()}: invalid HBA_AI_TIER '{env_tier}' (expected 'free' or 'paid')",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        cfg["tier"] = env_tier
+    if os.environ.get("HBA_AI_MODEL"):
+        cfg["model"] = os.environ["HBA_AI_MODEL"].strip()
+    if os.environ.get("HBA_AI_DECIDE_MODEL"):
+        cfg["decide_model"] = os.environ["HBA_AI_DECIDE_MODEL"].strip()
+    return cfg
+
+
+def ensure_allowed_model(model: str, tier: str, allow_paid: bool) -> str:
+    if allow_paid or tier == "paid":
+        return model
+    if model not in FREE_TIER_MODELS:
+        allowed = ", ".join(sorted(FREE_TIER_MODELS))
+        print(
+            f"{prog_name()}: model '{model}' is blocked (tier=free). Pass --paid or set tier=\"paid\" in "
+            f"{config_path()} to opt in. Free-tier allowed: {allowed}",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    return model
+
+
+def require_gemini_cli() -> str:
+    binary = shutil.which("gemini-api")
+    if binary:
+        return binary
+    print(
+        f"{prog_name()}: 'gemini-api' CLI is not installed.\n"
+        f"Install it with:\n  {INSTALL_CLI_CMD}\n"
+        f"Then connect your account with:\n  {prog_name()} auth login",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+
+def hba_global_flags(args: argparse.Namespace) -> list[str]:
+    flags: list[str] = []
+    tab = getattr(args, "tab", None) or os.environ.get("HBA_TAB")
+    session = getattr(args, "session", None) or os.environ.get("HBA_SESSION")
+    profile = getattr(args, "profile", None) or os.environ.get("HBA_PROFILE")
+    timeout = os.environ.get("HBA_TIMEOUT")
+    if tab:
+        flags += ["-T", tab]
+    if session:
+        flags += ["-s", session]
+    if profile:
+        flags += ["-p", profile]
+    if timeout:
+        flags += ["--timeout", timeout]
+    if os.environ.get("HBA_NO_SETTLE") == "1":
+        flags.append("--no-settle")
+    if os.environ.get("HBA_BOUNDARIES") == "1":
+        flags.append("--boundaries")
+    return flags
+
+
+def hba_bin() -> str:
+    return os.environ.get("HBA_BIN") or "hba"
+
+
+def run_cmd(cmd: list[str], stdin_text: str | None = None) -> str:
+    res = subprocess.run(cmd, input=stdin_text, capture_output=True, text=True)
+    if res.returncode != 0:
+        err = res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}"
+        print(f"{prog_name()}: command failed ({cmd[0]}): {err}", file=sys.stderr)
+        sys.exit(res.returncode if res.returncode != 0 else 1)
+    return res.stdout
+
+
+def extract_model_text(raw: str) -> str:
+    text = raw.strip()
+    if not text:
+        return ""
+    try:
+        obj = json.loads(text)
+    except json.JSONDecodeError:
+        return text
+    if isinstance(obj, dict) and "data" in obj and isinstance(obj["data"], dict) and "steps" not in obj:
+        obj = obj["data"]
+    chunks: list[str] = []
+    for step in (obj.get("steps") or []) if isinstance(obj, dict) else []:
+        if step.get("type") != "model_output":
+            continue
+        for item in step.get("content") or []:
+            if item.get("type") == "text" and item.get("text"):
+                chunks.append(item["text"])
+    return "".join(chunks).strip()
+
+
+def run_compress(
+    prompt: str,
+    stdin_text: str,
+    model: str,
+    cfg: dict,
+    allow_paid: bool,
+    allow_fallback: bool,
+) -> str:
+    gemini_cli = require_gemini_cli()
+    ensure_allowed_model(model, cfg["tier"], allow_paid)
+    candidates = [model]
+    if allow_fallback:
+        for fb in cfg["fallback_models"]:
+            if fb not in candidates and (allow_paid or cfg["tier"] == "paid" or fb in FREE_TIER_MODELS):
+                candidates.append(fb)
+
+    last_err = ""
+    payload = stdin_text.rstrip() + "\n\n---\n"
+    for cand in candidates:
+        body_obj: dict = {"store": False}
+        if cand not in NO_MINIMAL_THINKING_MODELS:
+            body_obj["generation_config"] = {"thinking_level": "minimal"}
+        cmd = [
+            gemini_cli,
+            "generate",
+            "-m",
+            cand,
+            prompt,
+            "--stdin",
+            "--stream=false",
+            "-o",
+            "json",
+            "--body",
+            json.dumps(body_obj),
+        ]
+        try:
+            res = subprocess.run(cmd, input=payload, capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            last_err = f"{cand}: timed out after 60s"
+            if allow_fallback:
+                continue
+            break
+        if res.returncode == 0:
+            return extract_model_text(res.stdout)
+        err = res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}"
+        last_err = err
+        transient = any(
+            tok in err.lower()
+            for tok in ("503", "429", "service_unavailable", "resource_exhausted", "high demand", "timeout")
+        )
+        if not (allow_fallback and transient):
+            break
+
+    print(f"{prog_name()}: command failed (gemini-api): {last_err}", file=sys.stderr)
+    sys.exit(1)
+
+
+def filter_static_net(raw: str) -> str:
+    kept: list[str] = []
+    for line in raw.splitlines():
+        if OK_STATUS_RE.search(line) and (STATIC_EXT_RE.search(line) or STATIC_HOST_RE.search(line)):
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def read_stdin_if_piped() -> str | None:
+    if not sys.stdin.isatty():
+        return sys.stdin.read()
+    return None
+
+
+def read_nonempty_piped_stdin() -> str | None:
+    """Return piped stdin only when non-empty, so /dev/null falls through to invoking hba."""
+    if not sys.stdin.isatty():
+        text = sys.stdin.read()
+        if text.strip():
+            return text
+    return None
+
+
+def cmd_auth(args: argparse.Namespace, cfg: dict) -> int:
+    action = args.action or "login"
+    if action == "status":
+        print(f"config: {config_path()}")
+        print(f"tier: {cfg['tier']}")
+        print(f"model: {cfg['model']}")
+        print(f"decide_model: {cfg['decide_model']}")
+        binary = shutil.which("gemini-api")
+        if not binary:
+            print(f"gemini-api: not installed (install with: {INSTALL_CLI_CMD})")
+            return 1
+        res = subprocess.run([binary, "whoami"], text=True)
+        return res.returncode
+
+    gemini_cli = require_gemini_cli()
+    if action == "login":
+        return subprocess.run([gemini_cli, "auth", "login"]).returncode
+    if action == "logout":
+        return subprocess.run([gemini_cli, "auth", "logout"]).returncode
+    print(f"{prog_name()}: unknown auth action '{action}'", file=sys.stderr)
+    return 2
+
+
+def cmd_net(args: argparse.Namespace, cfg: dict) -> int:
+    explicit_target = bool(args.tab or args.failed or args.filter or os.environ.get("HBA_TAB"))
+    piped = read_nonempty_piped_stdin() if not explicit_target else None
+    if piped is not None:
+        raw = piped
+    else:
+        cmd = [hba_bin(), *hba_global_flags(args), "net"]
+        if args.failed:
+            cmd.append("--failed")
+        if args.filter:
+            cmd += ["--filter", args.filter]
+        raw = run_cmd(cmd)
+
+    filtered = raw if args.keep_static else filter_static_net(raw)
+    real_lines = [ln for ln in filtered.splitlines() if ln.strip() and not TRUNCATION_LINE_RE.match(ln.strip())]
+    trunc_notes = [ln.strip() for ln in filtered.splitlines() if TRUNCATION_LINE_RE.match(ln.strip())]
+    if not real_lines:
+        suffix = f" ({'; '.join(trunc_notes)})" if trunc_notes else ""
+        print(f"(no matching network entries{suffix})")
+        return 0
+
+    filtered = "\n".join(real_lines)
+    if len(real_lines) <= 6 and len(filtered) <= 500 and not args.query:
+        print(filtered.strip())
+        return 0
+
+    focus = args.query or "failing, slow, or noteworthy API requests"
+    prompt = (
+        f"Compress this browser network log to only entries relevant to: {focus}. "
+        "Output one concise line per request with method, URL, status, timing, and error. "
+        "Never invent entries. No prose."
+    )
+    model = args.model or cfg["model"]
+    print(
+        run_compress(
+            prompt,
+            filtered,
+            model=model,
+            cfg=cfg,
+            allow_paid=args.paid,
+            allow_fallback=args.model is None,
+        )
+    )
+    return 0
+
+
+def cmd_snap(args: argparse.Namespace, cfg: dict) -> int:
+    piped = read_nonempty_piped_stdin() if not (args.tab or os.environ.get("HBA_TAB")) else None
+    raw = piped if piped is not None else run_cmd([hba_bin(), *hba_global_flags(args), "snap", "-i", "-c"])
+    if not raw.strip():
+        print("(empty snapshot)")
+        return 0
+    if not args.goal and len(raw) <= 2000:
+        print(raw.strip())
+        return 0
+    if args.goal:
+        prompt = (
+            f"Given this compact accessibility snapshot, return ONLY the relevant interactive [ref=e...] "
+            f"controls and minimal page state needed to: {args.goal}. No prose."
+        )
+    else:
+        prompt = (
+            "Compress this accessibility snapshot to the page heading/state and the key interactive "
+            "[ref=e...] controls in minimal lines. No prose."
+        )
+    model = args.model or cfg["model"]
+    print(
+        run_compress(
+            prompt,
+            raw,
+            model=model,
+            cfg=cfg,
+            allow_paid=args.paid,
+            allow_fallback=args.model is None,
+        )
+    )
+    return 0
+
+
+def cmd_read(args: argparse.Namespace, cfg: dict) -> int:
+    piped = read_nonempty_piped_stdin() if not (args.tab or os.environ.get("HBA_TAB")) else None
+    raw = piped if piped is not None else run_cmd([hba_bin(), *hba_global_flags(args), "read"])
+    if not raw.strip():
+        print("(empty page text)")
+        return 0
+    if not args.question and len(raw) <= 2000:
+        print(raw.strip())
+        return 0
+    if args.question:
+        prompt = f"Answer concisely from the text below (no filler): {args.question}"
+    else:
+        prompt = "Distill the text below into at most 5 brief bullet facts. No filler."
+    model = args.model or cfg["model"]
+    print(
+        run_compress(
+            prompt,
+            raw,
+            model=model,
+            cfg=cfg,
+            allow_paid=args.paid,
+            allow_fallback=args.model is None,
+        )
+    )
+    return 0
+
+
+def cmd_compress(args: argparse.Namespace, cfg: dict) -> int:
+    raw = read_stdin_if_piped()
+    if raw is None:
+        print(f"{prog_name()}: compress expects input on stdin", file=sys.stderr)
+        return 2
+    if not raw.strip():
+        return 0
+    prompt = (
+        (args.instruction + " Output ONLY the matching lines, no explanation.")
+        if args.instruction
+        else "Compress to the essential actionable facts, errors, and identifiers in minimal lines. No prose."
+    )
+    model = args.model or cfg["model"]
+    print(
+        run_compress(
+            prompt,
+            raw,
+            model=model,
+            cfg=cfg,
+            allow_paid=args.paid,
+            allow_fallback=args.model is None,
+        )
+    )
+    return 0
+
+
+def parse_gate_questions(items: list[str]) -> dict[str, dict[str, str]]:
+    if not items:
+        return DEFAULT_GATE_QUESTIONS
+    questions: dict[str, dict[str, str]] = {}
+    for item in items:
+        if "=" not in item:
+            print(f"{prog_name()}: invalid gate spec '{item}' (expected KEY=QUESTION)", file=sys.stderr)
+            sys.exit(2)
+        key, q = item.split("=", 1)
+        key = key.strip()
+        q = q.strip()
+        if not key or not q:
+            print(f"{prog_name()}: empty key or question in '{item}'", file=sys.stderr)
+            sys.exit(2)
+        questions[key] = {"type": "noul", "instructions": q}
+    return questions
+
+
+def parse_expectations(specs: list[str]) -> list[tuple[str, str, float]]:
+    parsed: list[tuple[str, str, float]] = []
+    for spec in specs:
+        m = re.fullmatch(r"\s*([A-Za-z0-9_.-]+)\s*(>=|<=)\s*([0-9]*\.?[0-9]+)\s*", spec)
+        if not m:
+            print(f"{prog_name()}: invalid --expect '{spec}' (use KEY>=VAL or KEY<=VAL)", file=sys.stderr)
+            sys.exit(2)
+        parsed.append((m.group(1), m.group(2), float(m.group(3))))
+    return parsed
+
+
+def is_transient_error(err: str) -> bool:
+    low = err.lower()
+    return any(
+        tok in low
+        for tok in ("503", "429", "service_unavailable", "resource_exhausted", "high demand", "timeout")
+    )
+
+
+def run_decide(
+    gemini_cli: str,
+    model: str,
+    body: str,
+    *,
+    input_path: Path | None = None,
+    stdin_text: str | None = None,
+    allow_fallback: bool = False,
+) -> str:
+    candidates = [model]
+    if allow_fallback and model == "gemini-decision-2":
+        candidates.append("gemini-decision-1")
+
+    last_err = ""
+    for cand in candidates:
+        cmd = [gemini_cli, "decide", "-m", cand]
+        if input_path is not None:
+            cmd += ["-i", str(input_path)]
+        else:
+            cmd.append("--stdin")
+        cmd += ["-o", "json", "--body", body]
+        try:
+            res = subprocess.run(cmd, input=stdin_text, capture_output=True, text=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            last_err = f"{cand}: timed out after 30s"
+            if allow_fallback:
+                continue
+            break
+        if res.returncode == 0:
+            return res.stdout
+        err = res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}"
+        last_err = err
+        if not (allow_fallback and is_transient_error(err)):
+            break
+
+    print(f"{prog_name()}: command failed (gemini-api): {last_err}", file=sys.stderr)
+    sys.exit(1)
+
+
+def cmd_gate(args: argparse.Namespace, cfg: dict) -> int:
+    gemini_cli = require_gemini_cli()
+    model = ensure_allowed_model(args.model or cfg["decide_model"], cfg["tier"], args.paid)
+    questions = parse_gate_questions(args.questions)
+    expectations = parse_expectations(args.expect or [])
+    body = json.dumps({"questions": questions})
+    as_json = bool(args.json or os.environ.get("HBA_JSON") == "1")
+    allow_fallback = args.model is None
+
+    tmp_shot: Path | None = None
+    try:
+        if args.shot or args.diff:
+            fd, name = tempfile.mkstemp(prefix="hba-ai-gate-", suffix=".png")
+            os.close(fd)
+            tmp_shot = Path(name)
+            shot_cmd = [hba_bin(), *hba_global_flags(args), "shot", str(tmp_shot)]
+            if args.diff:
+                shot_cmd += ["--diff", args.diff]
+            run_cmd(shot_cmd)
+            out = run_decide(gemini_cli, model, body, input_path=tmp_shot, allow_fallback=allow_fallback)
+        else:
+            piped = read_nonempty_piped_stdin() if not (args.tab or os.environ.get("HBA_TAB")) else None
+            raw = piped if piped is not None else run_cmd([hba_bin(), *hba_global_flags(args), "snap", "-i", "-c"])
+            out = run_decide(gemini_cli, model, body, stdin_text=raw, allow_fallback=allow_fallback)
+    finally:
+        if tmp_shot and tmp_shot.exists():
+            tmp_shot.unlink(missing_ok=True)
+
+    try:
+        data = json.loads(out)
+    except json.JSONDecodeError as exc:
+        print(f"{prog_name()}: invalid JSON from gemini-api decide: {exc}", file=sys.stderr)
+        return 1
+    answers = data.get("answers") or {}
+    if as_json:
+        print(json.dumps(data, indent=2))
+    else:
+        for key, ans in answers.items():
+            val = ans.get("noul", ans.get("choice", ans.get("score")))
+            conf = ans.get("confidence")
+            if isinstance(val, float) and isinstance(conf, float):
+                print(f"{key}={val:.2f} (conf={conf:.2f})")
+            else:
+                print(f"{key}={val} (conf={conf})")
+
+    failed = False
+    for key, op, thresh in expectations:
+        if key not in answers or "noul" not in answers[key]:
+            print(f"FAIL: missing noul answer for '{key}'", file=sys.stderr)
+            failed = True
+            continue
+        val = float(answers[key]["noul"])
+        ok = val >= thresh if op == ">=" else val <= thresh
+        if not ok:
+            print(f"FAIL: {key}={val:.2f} did not satisfy {op}{thresh}", file=sys.stderr)
+            failed = True
+    return 1 if failed else 0
+
+
+def add_common_flags(p: argparse.ArgumentParser) -> None:
+    p.add_argument("-m", "--model", help="Override Gemini model")
+    p.add_argument("--paid", action="store_true", help="Allow paid-tier Gemini models for this call")
+    p.add_argument("-T", "--tab", help="Target tab id")
+    p.add_argument("-s", "--session", help="Target session name")
+    p.add_argument("-p", "--profile", help="Target browser profile")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=prog_name(),
+        description="Optional Gemini add-on for hba: compression (gemini-4-helium) and state gating (gemini-decision-2).",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_auth = sub.add_parser("auth", help="Connect or inspect your Gemini account (via gemini-api)")
+    p_auth.add_argument("action", nargs="?", choices=["login", "status", "logout"], default="login")
+    p_auth.set_defaults(func=cmd_auth)
+
+    p_net = sub.add_parser("net", help="Strip static assets locally and compress network logs via Helium")
+    p_net.add_argument("query", nargs="?", help="Optional focus query")
+    p_net.add_argument("--failed", action="store_true", help="Pass --failed to hba net")
+    p_net.add_argument("--filter", help="Pass --filter to hba net")
+    p_net.add_argument("--keep-static", action="store_true", help="Do not drop 200/204/304 static asset lines")
+    add_common_flags(p_net)
+    p_net.set_defaults(func=cmd_net)
+
+    p_snap = sub.add_parser("snap", help="Compress hba snap -i -c to relevant [ref=e...] controls")
+    p_snap.add_argument("goal", nargs="?", help="Goal for selecting relevant refs")
+    add_common_flags(p_snap)
+    p_snap.set_defaults(func=cmd_snap)
+
+    p_read = sub.add_parser("read", help="Distill hba read output into brief facts or an answer")
+    p_read.add_argument("question", nargs="?", help="Optional question to answer from page text")
+    add_common_flags(p_read)
+    p_read.set_defaults(func=cmd_read)
+
+    p_comp = sub.add_parser("compress", help="Compress arbitrary stdin (logs, diffs, traces) via Helium")
+    p_comp.add_argument("instruction", nargs="?", help="Optional compression instruction")
+    p_comp.add_argument("-m", "--model", help="Override Gemini model")
+    p_comp.add_argument("--paid", action="store_true", help="Allow paid-tier Gemini models for this call")
+    p_comp.set_defaults(func=cmd_compress)
+
+    p_gate = sub.add_parser("gate", help="Evaluate yes/no page checks with gemini-decision-2 (0 output tokens)")
+    p_gate.add_argument("questions", nargs="*", help="KEY=QUESTION specs (defaults to loaded/error/login/captcha)")
+    p_gate.add_argument("--shot", action="store_true", help="Evaluate a screenshot from hba shot")
+    p_gate.add_argument("--diff", help="Evaluate a diff screenshot via hba shot --diff BASELINE")
+    p_gate.add_argument("--expect", action="append", help="Assertion KEY>=VAL or KEY<=VAL (exit 1 on failure)")
+    p_gate.add_argument("--json", action="store_true", help="Print raw JSON response")
+    add_common_flags(p_gate)
+    p_gate.set_defaults(func=cmd_gate)
+
+    return parser
+
+
+def main() -> int:
+    cfg = load_config()
+    parser = build_parser()
+    args = parser.parse_args()
+    return args.func(args, cfg)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

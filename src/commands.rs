@@ -69,5 +69,6 @@ pub async fn run(cx: &mut Cx<'_>, command: Command) -> Result<()> {
             Ok(())
         }
         Command::Doctor => crate::system::doctor(cx).await,
+        Command::Ai(_) => anyhow::bail!("ai runs client-side via the optional hba-ai add-on"),
     }
 }

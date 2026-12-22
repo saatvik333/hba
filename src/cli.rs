@@ -150,6 +150,9 @@ pub enum Command {
     Daemon(DaemonArgs),
     /// Check the browser endpoint, profiles and environment
     Doctor,
+    /// Optional Gemini add-on (requires `hba-ai`): auth, snap, read, net, gate, compress
+    #[command(disable_help_flag = true)]
+    Ai(AiArgs),
 }
 
 impl Command {
@@ -213,8 +216,16 @@ impl Command {
             Command::Browser(_) => "browser",
             Command::Daemon(_) => "daemon",
             Command::Doctor => "doctor",
+            Command::Ai(_) => "ai",
         }
     }
+}
+
+#[derive(Debug, Clone, Args, Serialize, Deserialize)]
+pub struct AiArgs {
+    /// Arguments forwarded verbatim to the `hba-ai` add-on
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARG")]
+    pub args: Vec<String>,
 }
 
 #[derive(Debug, Clone, Args, Serialize, Deserialize)]
@@ -1329,9 +1340,30 @@ mod tests {
 
     #[test]
     fn policy_names_match_known_commands() {
-        for cmd in [Command::Back, Command::Forward, Command::Profiles, Command::Status, Command::Doctor] {
+        for cmd in [
+            Command::Back,
+            Command::Forward,
+            Command::Profiles,
+            Command::Status,
+            Command::Doctor,
+            Command::Ai(AiArgs { args: Vec::new() }),
+        ] {
             assert!(crate::policy::KNOWN_COMMANDS.contains(&cmd.policy_name()));
         }
         assert_eq!(Cli::try_parse_from(["hba", "read"]).unwrap().command.policy_name(), "read");
+        assert_eq!(Cli::try_parse_from(["hba", "ai", "auth", "status"]).unwrap().command.policy_name(), "ai");
+    }
+
+    #[test]
+    fn ai_subcommand_forwards_args_and_help() {
+        let help = Cli::try_parse_from(["hba", "ai", "--help"]).unwrap();
+        let Command::Ai(ai) = help.command else { panic!("expected Ai") };
+        assert_eq!(ai.args, vec!["--help"]);
+
+        let snap = Cli::try_parse_from(["hba", "-s", "myproj", "-T", "t5", "ai", "snap", "find login"]).unwrap();
+        assert_eq!(snap.session.as_deref(), Some("myproj"));
+        assert_eq!(snap.tab.as_deref(), Some("t5"));
+        let Command::Ai(ai) = snap.command else { panic!("expected Ai") };
+        assert_eq!(ai.args, vec!["snap", "find login"]);
     }
 }

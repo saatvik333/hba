@@ -4,6 +4,7 @@
 //! DevTools connection, sessions and attached tabs warm.
 
 mod actions;
+mod addon;
 mod browser;
 mod cdp;
 mod cli;

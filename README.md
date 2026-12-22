@@ -219,8 +219,13 @@ Global flags: `-s/--session`, `-p/--profile`, `-T/--tab`, `--json`, `--timeout`,
 | Extensions | `ext` (`load`, `reload`, `rm`, `eval`, `logs`, `errors`, `popup`, `open`, `storage`, `sw`), `js --world EXT` |
 | Escape hatches | `js`, `cdp`, `run` (batch commands in one call) |
 | Browser and daemon | `browser launch/restart/endpoint`, `daemon status/stop`, `doctor` |
+| Optional Gemini add-on | `ai auth/snap/read/net/gate/compress` (requires `hba-ai`; see [addons/hba-ai](addons/hba-ai/README.md)) |
 
 </details>
+
+## Optional add-on: `hba ai`
+
+Core `hba` stays zero-dependency and tiny. Install the optional [`hba-ai`](addons/hba-ai/README.md) add-on to connect your Gemini account (`hba ai auth login`) for `gemini-4-helium` output compression (89–99% smaller context) and `gemini-decision-2` page-state gates (0 output tokens). Free tier by default; opt in to paid models with `--paid` or `~/.config/hba/ai.toml`.
 
 ## Documentation and community
 

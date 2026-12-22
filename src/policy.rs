@@ -13,7 +13,7 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     "focus", "fill", "type", "press", "check", "uncheck", "select", "upload", "drag", "scroll", "mouse", "wait",
     "dialog", "download", "js", "cdp", "run", "tabs", "tab", "window", "profiles", "status", "close", "console",
     "errors", "net", "perf", "devtools", "emulate", "cookies", "storage", "state", "perms", "ext", "clip", "browser",
-    "daemon", "doctor",
+    "daemon", "doctor", "ai",
 ];
 
 /// Domain allow/deny filter enforced on navigations and document requests when non-empty.

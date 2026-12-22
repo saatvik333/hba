@@ -50,6 +50,9 @@ fn usage(message: String) -> anyhow::Error {
 }
 
 fn run(cli: Cli) -> Result<u8> {
+    if let Command::Ai(args) = &cli.command {
+        return crate::addon::run_ai(&cli, &args.args);
+    }
     let mut stdin = StdinOnce::default();
     let mut command = cli.command;
     resolve_inputs(&mut command, &mut stdin)?;
@@ -273,6 +276,9 @@ fn load_script(args: &mut RunArgs, stdin: &mut StdinOnce) -> Result<()> {
         let mut command = Cli::from_arg_matches(&found).map_err(clap_error)?.command;
         if matches!(command, Command::Run(_)) {
             return Err(usage(format!("line {number}: scripts cannot nest `run`")));
+        }
+        if matches!(command, Command::Ai(_)) {
+            return Err(usage(format!("line {number}: scripts cannot run external add-on `ai`")));
         }
         let mut no_stdin = StdinOnce { used: true };
         resolve_inputs(&mut command, &mut no_stdin).map_err(|error| usage(format!("line {number}: {error:#}")))?;

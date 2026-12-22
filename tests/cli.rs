@@ -818,3 +818,41 @@ fn boundaries_flag_is_accepted_and_disallowed_in_run_script() {
     let error = home.refused(&["run", script.to_str().expect("utf-8")], &[]);
     assert!(error.contains("--boundaries"), "{error}");
 }
+
+#[test]
+fn ai_addon_forwarding_policy_config_and_run_script() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = Home::new("ai-addon");
+    let addon = home.path("fake-hba-ai");
+    fs::write(&addon, "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$HBA_SESSION\" \"$HBA_TAB\" \"$*\"\n").expect("write fake addon");
+    let mut perms = fs::metadata(&addon).expect("stat fake addon").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&addon, perms).expect("chmod fake addon");
+
+    let vars = [("HBA_AI_BIN", addon.as_path())];
+    let out = home.ok(&["-s", "demo", "-T", "t3", "ai", "snap", "find login"], &vars);
+    assert_eq!(out.trim(), "demo|t3|snap find login");
+
+    // deny_commands blocks ai
+    home.write_config("deny_commands = [\"ai\"]\n");
+    let denied = home.fails(&["ai", "auth", "status"], &vars);
+    assert!(denied.contains("deny_commands"), "{denied}");
+
+    // invalid config fails closed instead of bypassing deny_commands
+    home.write_config("not_a_real_key = 123\n");
+    let bad_cfg = home.fails(&["ai", "auth", "status"], &vars);
+    assert!(bad_cfg.contains("invalid config") || bad_cfg.contains("unknown field"), "{bad_cfg}");
+
+    // missing HBA_AI_BIN reports clear error
+    home.write_config("");
+    let missing = home.path("does-not-exist");
+    let err = home.fails(&["ai", "auth", "status"], &[("HBA_AI_BIN", missing.as_path())]);
+    assert!(err.contains("not an executable file"), "{err}");
+
+    // hba run rejects ai script lines
+    let script = home.path("ai.hba");
+    fs::write(&script, "ai auth status\n").expect("write ai script");
+    let run_err = home.refused(&["run", script.to_str().expect("utf-8")], &vars);
+    assert!(run_err.contains("external add-on"), "{run_err}");
+}
