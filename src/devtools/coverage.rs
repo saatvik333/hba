@@ -25,6 +25,7 @@ const SHOWN: usize = 20;
 /// Coverage being collected on a tab.
 #[derive(Debug)]
 pub(super) struct Run {
+    id: u64,
     pub(super) session: Arc<str>,
     /// The page's own style sheets seen since coverage started, by id.
     sheets: HashMap<String, Sheet>,
@@ -71,13 +72,14 @@ pub(super) fn on_style_sheet(page: &Page, event: &Event) {
 /// `hba perf coverage start`: precise JS coverage and CSS rule tracking on the page session.
 pub(super) async fn start(cx: &mut Cx<'_>, page: &Arc<Page>) -> Result<()> {
     let session = page.session()?;
+    let run_id = super::perf::next_run_id();
     {
         let mut state = page.devtools.lock().expect("devtools lock");
         if state.coverage.is_some() {
             bail!("coverage is already running on this tab; `hba perf coverage stop` reports it");
         }
         // Before CSS.enable, which announces the existing style sheets.
-        state.coverage = Some(Run { session: Arc::clone(&session), sheets: HashMap::new() });
+        state.coverage = Some(Run { id: run_id, session: Arc::clone(&session), sheets: HashMap::new() });
     }
     // Its own task, so a client that hangs up leaves coverage either running and recorded or off.
     let page = Arc::clone(page);
@@ -96,7 +98,12 @@ pub(super) async fn start(cx: &mut Cx<'_>, page: &Arc<Page>) -> Result<()> {
         let (js, css) = tokio::join!(js, css);
         let started = js.and(css);
         if started.is_err() {
-            page.devtools.lock().expect("devtools lock").coverage = None;
+            {
+                let mut state = page.devtools.lock().expect("devtools lock");
+                if state.coverage.as_ref().is_some_and(|r| r.id == run_id) {
+                    state.coverage = None;
+                }
+            }
             finish(&page, &session).await;
         }
         started

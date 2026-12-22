@@ -175,10 +175,21 @@ impl Browser {
     }
 
     /// Re-applies Fetch interception rules on every attached page after domain policy toggled.
-    pub async fn sync_routes(&self) {
+    pub async fn sync_routes(&self) -> Result<()> {
+        let mut first_err = None;
+        let strict = self.config().domain_policy.is_active();
         for page in self.pages() {
-            crate::routes::apply(&page).await.ok();
+            if let Err(error) = crate::routes::apply(&page).await
+                && strict
+                && first_err.is_none()
+            {
+                first_err = Some(error);
+            }
         }
+        if let Some(error) = first_err {
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<TargetEvent> {
@@ -418,16 +429,20 @@ impl Browser {
             return Ok(page);
         }
         let config = self.config();
-        let page = Page::attach(self.cdp.clone(), Arc::clone(&self.world), config.humanize, tab).await?;
-        page.set_domain_policy(config.domain_policy.clone());
-        if config.domain_policy.is_active() {
-            crate::routes::apply(&page).await.ok();
-        }
+        let page =
+            Page::attach(self.cdp.clone(), Arc::clone(&self.world), config.humanize, config.domain_policy.clone(), tab)
+                .await?;
+        let detach_guard = Undo::new({
+            let page = Arc::clone(&page);
+            async move { page.detach().await }
+        });
         let displaced = self.pages.lock().expect("pages lock").insert(tab.to_owned(), Arc::clone(&page));
+        detach_guard.disarm();
         if let Some(old) = displaced
             && old.is_live()
         {
-            old.detach().await;
+            let old_guard = Undo::new(async move { old.detach().await });
+            old_guard.finish().await;
         }
         Ok(page)
     }

@@ -7,8 +7,9 @@ use crate::daemon::Cx;
 
 pub async fn run(cx: &mut Cx<'_>, command: Command) -> Result<()> {
     let name = command.policy_name();
-    if !command.is_local()
-        && let Ok(config) = cx.config()
+    let config =
+        if matches!(command, Command::Doctor) || command.is_local() { cx.config().ok() } else { Some(cx.config()?) };
+    if let Some(config) = config
         && config.deny_commands.iter().any(|denied| denied == name)
     {
         anyhow::bail!("command {name:?} is disabled by deny_commands");

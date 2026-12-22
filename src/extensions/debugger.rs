@@ -125,7 +125,15 @@ impl State {
             return self.sessions.remove(&target).map(|attached| attached.session);
         }
         let key = log_key(attached.context.as_deref(), &attached.extension);
-        if let Some(log) = self.logs.get_mut(&key) {
+        let fallback_key = (None, attached.extension.clone());
+        let log = if self.logs.contains_key(&key) {
+            self.logs.get_mut(&key)
+        } else if key != fallback_key {
+            self.logs.get_mut(&fallback_key)
+        } else {
+            None
+        };
+        if let Some(log) = log {
             record(log, attached.kind, event);
         }
         None
@@ -289,8 +297,12 @@ fn adopt_page(browser: &Arc<Browser>, info: Arc<TargetInfo>) {
     let browser = Arc::clone(browser);
     tokio::spawn(async move {
         let _gate = gate.lock().await;
-        let attached = browser.extensions.lock().expect("extensions lock").sessions.contains_key(&info.target_id);
-        if !attached {
+        let (still_capturing, attached) = {
+            let state = browser.extensions.lock().expect("extensions lock");
+            let capturing = state.logs.contains_key(&key) || state.logs.contains_key(&(None, id.clone()));
+            (capturing, state.sessions.contains_key(&info.target_id))
+        };
+        if still_capturing && !attached {
             // The page may close before hba attaches; the next `hba ext logs` looks again.
             attach(&browser, &info, &id, Kind::Page).await.ok();
         }
@@ -498,7 +510,8 @@ impl Debugger<'_> {
     }
 
     pub fn capturing(&self, id: &str) -> bool {
-        self.state().logs.contains_key(&log_key(self.context, id))
+        let state = self.state();
+        state.logs.contains_key(&log_key(self.context, id)) || state.logs.contains_key(&(None, id.to_owned()))
     }
 
     /// Whether hba holds a session on the extension's worker or background page.
@@ -660,16 +673,40 @@ impl Debugger<'_> {
             state.logs.entry(key.clone()).or_default();
             (started, state.wakes_worker(ext, self.context))
         };
+        let rolled = Arc::new(std::sync::Mutex::new((Vec::<String>::new(), Vec::<String>::new())));
         let rollback = Undo::new({
             let browser = Arc::clone(self.browser);
             let key = key.clone();
+            let rolled = Arc::clone(&rolled);
             async move {
-                if started {
-                    browser.extensions.lock().expect("extensions lock").logs.remove(&key);
+                let (attached_ids, promoted_ids) = {
+                    let mut r = rolled.lock().expect("rollback lock");
+                    (std::mem::take(&mut r.0), std::mem::take(&mut r.1))
+                };
+                let to_detach = {
+                    let mut state = browser.extensions.lock().expect("extensions lock");
+                    if started {
+                        state.logs.remove(&key);
+                    }
+                    for target_id in promoted_ids {
+                        if let Some(attached) = state.sessions.get_mut(&target_id) {
+                            attached.logging = false;
+                        }
+                    }
+                    let mut sessions = Vec::new();
+                    for target_id in attached_ids {
+                        if let Some(attached) = state.sessions.remove(&target_id) {
+                            sessions.push(attached.session);
+                        }
+                    }
+                    sessions
+                };
+                for session in to_detach {
+                    detach(&browser.cdp, &session).await;
                 }
             }
         });
-        let attached = self.attach_capture(ext, wake_worker, started).await;
+        let attached = self.attach_capture(ext, wake_worker, started, &rolled).await;
         if attached.is_err() {
             rollback.finish().await;
         } else {
@@ -691,6 +728,7 @@ impl Debugger<'_> {
         ext: &Extension,
         wake_worker: bool,
         started: bool,
+        rolled: &Arc<std::sync::Mutex<(Vec<String>, Vec<String>)>>,
     ) -> Result<(Vec<TargetInfo>, bool, Option<String>)> {
         let mut targets = self.targets(&ext.id).await?;
         let mut woke = false;
@@ -721,8 +759,11 @@ impl Debugger<'_> {
                     if let Some(attached) = self.state().sessions.get_mut(&target.target_id) {
                         attached.logging = true;
                     }
+                    rolled.lock().expect("rollback lock").1.push(target.target_id.clone());
                 }),
-                None => attach(self.browser, target, &ext.id, kind).await.map(drop),
+                None => attach(self.browser, target, &ext.id, kind).await.map(|_| {
+                    rolled.lock().expect("rollback lock").0.push(target.target_id.clone());
+                }),
             };
             // Pages come and go at any moment; only the worker must be reachable.
             if kind != Kind::Page {
@@ -762,7 +803,11 @@ impl Debugger<'_> {
     /// The last `last` captured console entries, after how many earlier ones are left out.
     pub fn entries(&self, id: &str, last: usize) -> (usize, Vec<Entry>) {
         let state = self.state();
-        let Some(log) = state.logs.get(&log_key(self.context, id)) else { return (0, Vec::new()) };
+        let key = log_key(self.context, id);
+        let fallback = (None, id.to_owned());
+        let Some(log) = state.logs.get(&key).or_else(|| state.logs.get(&fallback)) else {
+            return (0, Vec::new());
+        };
         let earlier = log.entries.len().saturating_sub(last);
         (earlier, log.entries.iter().skip(earlier).cloned().collect())
     }
@@ -770,7 +815,11 @@ impl Debugger<'_> {
     /// Forgets captured entries, those already received included; returns how many there were.
     pub async fn clear(&self, id: &str) -> usize {
         self.flush().await;
-        self.state().logs.get_mut(&log_key(self.context, id)).map_or(0, |log| {
+        let mut state = self.state();
+        let key = log_key(self.context, id);
+        let fallback = (None, id.to_owned());
+        let target = if state.logs.contains_key(&key) { key } else { fallback };
+        state.logs.get_mut(&target).map_or(0, |log| {
             let count = log.entries.len();
             log.clear();
             count
@@ -789,7 +838,11 @@ impl Debugger<'_> {
 
     /// Detaches every session of the extension and drops its captured console.
     pub async fn forget(&self, id: &str) {
-        self.state().logs.remove(&log_key(self.context, id));
+        {
+            let mut state = self.state();
+            state.logs.remove(&log_key(self.context, id));
+            state.logs.remove(&(None, id.to_owned()));
+        }
         self.release(id).await;
     }
 }

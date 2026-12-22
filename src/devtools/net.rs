@@ -516,24 +516,25 @@ fn sniff(body: &[u8]) -> &'static str {
 
 async fn route(cx: &mut Cx<'_>, page: &Arc<Page>, rules: Vec<Rule>) -> Result<()> {
     let added: Vec<String> = rules.iter().map(ToString::to_string).collect();
-    let (previous, total) = {
-        let mut table = page.routes.lock().expect("routes lock");
-        let previous = table.clone();
-        for rule in rules {
-            table.add(rule);
-        }
-        (previous, table.len())
-    };
     let page_task = Arc::clone(page);
-    let applied = super::to_completion(async move {
-        let outcome = crate::routes::apply(&page_task).await;
+    let total = super::to_completion(async move {
+        let _gate = page_task.fetch_gate.lock().await;
+        let (previous, total) = {
+            let mut table = page_task.routes.lock().expect("routes lock");
+            let previous = table.clone();
+            for rule in rules {
+                table.add(rule);
+            }
+            (previous, table.len())
+        };
+        let outcome = crate::routes::apply_locked(&page_task).await;
         if outcome.is_err() {
             *page_task.routes.lock().expect("routes lock") = previous;
+            crate::routes::apply_locked(&page_task).await.ok();
         }
-        outcome
+        outcome.map(|()| total)
     })
-    .await;
-    applied?;
+    .await?;
     let tab = cx.tab_number(&page.tab);
     for rule in &added {
         cx.say(format!("{rule} on {tab}"));
@@ -543,35 +544,38 @@ async fn route(cx: &mut Cx<'_>, page: &Arc<Page>, rules: Vec<Rule>) -> Result<()
 }
 
 async fn unroute(cx: &mut Cx<'_>, page: &Arc<Page>, pattern: Option<&str>) -> Result<()> {
-    let (previous, removed, left) = {
-        let mut rules = page.routes.lock().expect("routes lock");
-        let previous = rules.clone();
-        let removed = rules.remove(pattern);
-        (previous, removed, rules.iter().map(ToString::to_string).collect::<Vec<String>>())
-    };
-    if removed == 0 {
-        match pattern {
-            Some(pattern) if left.is_empty() => bail!("no rule for {pattern}; no rules are active"),
-            Some(pattern) => bail!("no rule for {pattern}; active: {}", left.join("; ")),
-            None => {
-                // Still sync Fetch.disable in case an earlier call left interception desynced.
-                let page_task = Arc::clone(page);
-                super::to_completion(async move { crate::routes::apply(&page_task).await }).await.ok();
-                cx.say("no rules were active");
-                return Ok(());
+    let pattern_owned = pattern.map(str::to_owned);
+    let page_task = Arc::clone(page);
+    let (removed, left) = super::to_completion(async move {
+        let _gate = page_task.fetch_gate.lock().await;
+        let (previous, removed, left) = {
+            let mut rules = page_task.routes.lock().expect("routes lock");
+            let previous = rules.clone();
+            let removed = rules.remove(pattern_owned.as_deref());
+            (previous, removed, rules.iter().map(ToString::to_string).collect::<Vec<String>>())
+        };
+        if removed == 0 {
+            match pattern_owned.as_deref() {
+                Some(pattern) if left.is_empty() => bail!("no rule for {pattern}; no rules are active"),
+                Some(pattern) => bail!("no rule for {pattern}; active: {}", left.join("; ")),
+                None => {
+                    crate::routes::apply_locked(&page_task).await.ok();
+                    return Ok((0, left));
+                }
             }
         }
-    }
-    let page_task = Arc::clone(page);
-    let applied = super::to_completion(async move {
-        let outcome = crate::routes::apply(&page_task).await;
+        let outcome = crate::routes::apply_locked(&page_task).await;
         if outcome.is_err() {
             *page_task.routes.lock().expect("routes lock") = previous;
+            crate::routes::apply_locked(&page_task).await.ok();
         }
-        outcome
+        outcome.map(|()| (removed, left))
     })
-    .await;
-    applied?;
+    .await?;
+    if removed == 0 {
+        cx.say("no rules were active");
+        return Ok(());
+    }
     if left.is_empty() {
         cx.say(format!("removed {}; requests are no longer intercepted", output::count(removed, "rule")));
     } else {

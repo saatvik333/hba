@@ -922,14 +922,29 @@ async fn print(page: Arc<Page>, params: Value, path: PathBuf, timeout: Duration)
         .await
         .context("printing to PDF")?;
     let printed: Printed = serde_json::from_str(printed.get()).context("the browser returned no PDF stream")?;
-    let file = match crate::output::create(&path) {
+    let tmp = crate::output::temp_sibling(&path);
+    let file = match crate::output::create_private(&tmp) {
         Ok(file) => file,
         Err(error) => {
             page.cdp.send("IO.close", json!({"handle": printed.stream}), Some(&session)).await.ok();
-            return Err(error);
+            return Err(error).with_context(|| format!("creating {}", path.display()));
         }
     };
-    save_stream(&page.cdp, &session, &printed.stream, file, &path).await
+    let saved = save_stream(&page.cdp, &session, &printed.stream, file, &tmp).await;
+    match saved {
+        Ok(written) => {
+            std::fs::rename(&tmp, &path)
+                .inspect_err(|_| {
+                    let _ = std::fs::remove_file(&tmp);
+                })
+                .with_context(|| format!("writing {}", path.display()))?;
+            Ok(written)
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(error)
+        }
+    }
 }
 
 /// Copies a protocol stream (a PDF, a trace) into `file`, which is `path`, and closes the stream;
@@ -1079,6 +1094,18 @@ mod tests {
         std::fs::write(&path, "an earlier report").expect("write");
         let printed = print(page, json!({}), path.clone(), Duration::from_secs(1)).await;
         assert!(printed.is_err(), "the browser refused to print");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "an earlier report");
+        std::fs::remove_file(path).expect("remove");
+    }
+
+    #[tokio::test]
+    async fn a_failed_pdf_stream_read_leaves_the_existing_file_intact() {
+        let (page, cdp, _) = crate::page::tests::attached_page().await;
+        crate::page::tests::steer(&cdp, "Test.fail", json!({"method": "IO.read", "message": "stream lost"})).await;
+        let path = std::env::temp_dir().join(format!("hba-print-stream-{}.pdf", std::process::id()));
+        std::fs::write(&path, "an earlier report").expect("write");
+        let printed = print(page, json!({}), path.clone(), Duration::from_secs(1)).await;
+        assert!(printed.is_err(), "IO.read failure must fail print()");
         assert_eq!(std::fs::read_to_string(&path).expect("read"), "an earlier report");
         std::fs::remove_file(path).expect("remove");
     }

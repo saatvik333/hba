@@ -133,6 +133,8 @@ pub struct Hub {
     handshake: Mutex<Option<Handshake>>,
     pub store: Mutex<Store>,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Serializes `hba close --all` before locking individual sessions to prevent AB-BA deadlocks.
+    close_all_gate: tokio::sync::Mutex<()>,
     source: Arc<Source>,
     pub started: Instant,
     activity: Mutex<Activity>,
@@ -150,6 +152,7 @@ impl Hub {
             browser: tokio::sync::Mutex::new(None),
             handshake: Mutex::new(None),
             locks: Mutex::new(HashMap::new()),
+            close_all_gate: tokio::sync::Mutex::new(()),
             source: Arc::new(Source::new()),
             started: Instant::now(),
             activity: Mutex::new(Activity { running: 0, since: Instant::now() }),
@@ -187,7 +190,7 @@ impl Hub {
             let config = self.config()?;
             if browser.config().same_browser(&config) {
                 if browser.set_config(config) {
-                    browser.sync_routes().await;
+                    browser.sync_routes().await?;
                 }
                 return Ok(Some(browser));
             }
@@ -217,7 +220,7 @@ impl Hub {
             if let Some(browser) = slot.as_ref().filter(|browser| browser.is_connected()) {
                 if browser.config().same_browser(&config) {
                     if browser.set_config(config) {
-                        browser.sync_routes().await;
+                        browser.sync_routes().await?;
                     }
                     return Ok(Arc::clone(browser));
                 }
@@ -517,6 +520,26 @@ impl Hub {
         let started = Instant::now();
         let name = if *crate::trace::ENABLED { command_name(&request.command) } else { String::new() };
         let mut hung_up = std::pin::pin!(hung_up);
+        let is_close_all = matches!(request.command, Command::Close(ref c) if c.all);
+        // `close --all` acquires its gate BEFORE locking `cx.session` so concurrent calls never AB-BA deadlock.
+        let _close_all_guard = if is_close_all {
+            match tokio::select! {
+                guard = tokio::time::timeout(timeout, self.close_all_gate.lock()) => Some(guard),
+                () = &mut hung_up => None,
+            } {
+                None => return None,
+                Some(Ok(guard)) => Some(guard),
+                Some(Err(_)) => {
+                    return Some(Reply::Done {
+                        stdout: String::new(),
+                        stderr: format!("hba: another `close --all` stayed busy for {}s", timeout.as_secs_f32()),
+                        code: 1,
+                    });
+                }
+            }
+        } else {
+            None
+        };
         // Commands of one session run in order.
         let locked = if local {
             Some(Ok(None))

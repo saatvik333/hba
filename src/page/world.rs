@@ -80,13 +80,13 @@ impl Page {
             expression: crate::injected::Bootstrap<'a>,
             context_id: i64,
         }
-        let (session, seq) = {
+        let (session, seq, generation) = {
             let state = self.state();
             let entry = state.frames.get(frame).with_context(|| format!("frame {frame} is gone"))?;
             if let Some(world) = &entry.world {
                 return Ok(world.clone());
             }
-            (Arc::clone(&entry.session), entry.seq)
+            (Arc::clone(&entry.session), entry.seq, entry.generation)
         };
         // A navigation can replace the document between the two calls.
         let created: Created = self
@@ -103,8 +103,17 @@ impl Page {
             bail!("starting the page engine failed: {}", details.message());
         }
         let engine = evaluated.result.object_id.context("the page engine did not start")?;
-        let world = World { session, frame: frame.to_owned(), context: created.execution_context_id, engine };
-        if let Some(entry) = self.state().frames.get_mut(frame) {
+        let world = World {
+            session: Arc::clone(&session),
+            frame: frame.to_owned(),
+            context: created.execution_context_id,
+            engine,
+        };
+        if let Some(entry) = self.state().frames.get_mut(frame)
+            && entry.session == session
+            && entry.generation == generation
+            && entry.world.is_none()
+        {
             entry.world = Some(world.clone());
         }
         Ok(world)

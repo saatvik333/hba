@@ -226,6 +226,7 @@ impl Page {
                         session: Arc::clone(session),
                         parent: attached.parent_frame_id,
                         seq: state.next_seq,
+                        generation: 0,
                         world: None,
                     };
                     state.frames.entry(attached.frame_id).or_insert(frame);
@@ -383,9 +384,11 @@ impl Page {
                         session: Arc::clone(&session),
                         parent: None,
                         seq,
+                        generation: 0,
                         world: None,
                     });
                     frame.session = Arc::clone(&session);
+                    frame.generation = frame.generation.wrapping_add(1);
                     frame.world = None;
                 }
                 tokio::spawn(Arc::clone(self).init_frame(session));
@@ -430,24 +433,41 @@ impl Page {
             let session = Arc::clone(session);
             state.primary = Some(Arc::clone(&session));
             state.page_target = Some(info.target_id.clone());
+            state.swapping = true;
             session
         };
         let page = Arc::clone(self);
         tokio::spawn(async move {
             match page.cdp.call::<FrameTree>("Page.getFrameTree", json!({}), Some(&session)).await {
                 Ok(tree) => {
-                    page.load_tree(&tree.frame_tree, &session, true);
-                    {
+                    let adopted = {
                         let mut state = page.state();
-                        state.navigations += 1;
-                        state.pending = None;
-                        state.dialog = None;
+                        if state.primary.as_ref() == Some(&session) {
+                            state.swapping = false;
+                            state.drop_frames(|_, frame| frame.session != session);
+                            state.navigations += 1;
+                            state.pending = None;
+                            state.dialog = None;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if !adopted {
+                        return;
                     }
+                    page.load_tree(&tree.frame_tree, &session, true);
                     page.signal(Signal::Committed);
                     // The new page session has never had console capture.
                     crate::console::on_session(&page, &session).await;
                 }
-                Err(error) => eprintln!("hba: adopting the activated prerendered page failed: {error:#}"),
+                Err(error) => {
+                    let mut state = page.state();
+                    if state.primary.as_ref() == Some(&session) {
+                        state.swapping = false;
+                    }
+                    eprintln!("hba: adopting the activated prerendered page failed: {error:#}");
+                }
             }
         });
     }
@@ -501,7 +521,7 @@ impl Page {
         // A new frame or prerendered page waits for the debugger, so interception and emulation
         // are in place before its first request and script. Every command goes out, in this
         // order, before any reply is awaited: a waiting page may answer only once it runs.
-        let (enabled, network, attach, tree, focus, (), (), resumed) = tokio::join!(
+        let (enabled, network, attach, tree, focus, routes, (), resumed) = tokio::join!(
             biased;
             page_enable,
             network,
@@ -512,7 +532,7 @@ impl Page {
             crate::emulate::on_session(self, session, is_page),
             cdp.send("Runtime.runIfWaitingForDebugger", json!({}), s),
         );
-        enabled.and(network).and(attach).and(focus).and(resumed)?;
+        enabled.and(network).and(attach).and(focus).and(routes).and(resumed)?;
         self.load_tree(&tree?.frame_tree, session, is_page);
         // Enabling lifecycle events replays the ones already fired, so the frames must be known.
         cdp.send("Page.setLifecycleEventsEnabled", json!({"enabled": true}), s).await?;
@@ -540,6 +560,7 @@ impl Page {
                 session: Arc::clone(session),
                 parent: node.frame.parent_id.clone(),
                 seq,
+                generation: 0,
                 world: None,
             });
             entry.session = Arc::clone(session);
@@ -576,12 +597,14 @@ impl Page {
             session: Arc::clone(session),
             parent: frame.parent_id.clone(),
             seq: next,
+            generation: 0,
             world: None,
         });
         let fresh = entry.seq == next;
         // The session that commits the document hosts the frame now: an out-of-process frame
         // that moved back into its parent's process must not go when its old session does.
         entry.session = Arc::clone(session);
+        entry.generation = entry.generation.wrapping_add(1);
         entry.world = None;
         if is_main {
             entry.seq = 0;

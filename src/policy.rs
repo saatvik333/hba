@@ -2,10 +2,11 @@
 //! content boundaries to defend against prompt injection when driving a signed-in browser.
 
 use std::fmt::Write as _;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use anyhow::{Result, bail};
 
-use crate::output::web_host;
+use crate::output::host_of;
 
 /// Known top-level command names accepted by `deny_commands`.
 pub const KNOWN_COMMANDS: &[&str] = &[
@@ -26,7 +27,7 @@ pub struct DomainPolicy {
 impl DomainPolicy {
     pub fn new(allowed: Vec<String>, blocked: Vec<String>) -> Self {
         let clean = |list: Vec<String>| {
-            list.into_iter().map(|entry| entry.trim().to_ascii_lowercase()).filter(|entry| !entry.is_empty()).collect()
+            list.into_iter().map(|entry| canonicalize_pattern(&entry)).filter(|entry| !entry.is_empty()).collect()
         };
         Self { allowed: clean(allowed), blocked: clean(blocked) }
     }
@@ -35,39 +36,236 @@ impl DomainPolicy {
         !self.allowed.is_empty() || !self.blocked.is_empty()
     }
 
-    /// Checks whether navigating to `url` is allowed. Browser-internal plumbing URLs
-    /// (`about:blank`, `chrome://version`, `chrome://extensions`, `devtools://`,
-    /// `chrome-extension://`) remain allowed so tab creation and helpers keep working.
+    /// Checks whether navigating to `url` is allowed. Only `about:blank`, the exact generated
+    /// `data:text/html,<title>hba <hex></title>` marker tab, and read-only setup pages
+    /// (`chrome|brave|edge://version|extensions|inspect`) are exempted from domain checks.
     pub fn check_url(&self, url: &str) -> Result<()> {
         if !self.is_active() {
             return Ok(());
         }
-        let lower = url.trim().to_ascii_lowercase();
-        if lower == "about:blank"
-            || lower.starts_with("chrome://")
-            || lower.starts_with("brave://")
-            || lower.starts_with("edge://")
-            || lower.starts_with("devtools://")
-            || lower.starts_with("chrome-extension://")
-            || lower.starts_with("data:text/html,<title>hba ")
-        {
+        let cleaned = strip_whatwg_whitespace(url);
+        let lower = cleaned.to_ascii_lowercase();
+        if is_exempt_url(&lower) {
             return Ok(());
         }
-        let Some(host) = web_host(url) else {
-            if self.allowed.is_empty() {
-                return Ok(());
-            }
-            bail!("URL {url:?} is blocked by allowed_domains (only matching http(s) hosts are allowed)");
+        // Unwrap nested schemes so `blob:https://blocked.test/...` and `view-source:...` cannot bypass policy.
+        if let Some(inner) = lower.strip_prefix("blob:").or_else(|| lower.strip_prefix("view-source:")) {
+            return self.check_url(inner);
+        }
+        let Some(raw_host) = policy_web_host(&cleaned) else {
+            bail!("URL {url:?} is blocked by domain policy (only matching http(s) hosts are allowed)");
         };
-        let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(&host);
-        if let Some(pattern) = self.blocked.iter().find(|pattern| domain_matches(host, pattern)) {
+        let host = canonicalize_host(&raw_host);
+        if host.is_empty() {
+            bail!("URL {url:?} is blocked by domain policy (missing host)");
+        }
+        if let Some(pattern) = self.blocked.iter().find(|pattern| domain_matches(&host, pattern)) {
             bail!("host {host:?} is blocked by blocked_domains ({pattern})");
         }
-        if !self.allowed.is_empty() && !self.allowed.iter().any(|pattern| domain_matches(host, pattern)) {
+        if !self.allowed.is_empty() && !self.allowed.iter().any(|pattern| domain_matches(&host, pattern)) {
             bail!("host {host:?} is not permitted by allowed_domains");
         }
         Ok(())
     }
+}
+
+/// Strips leading/trailing C0 controls and ASCII space and drops embedded tab/CR/LF per WHATWG URL rules.
+fn strip_whatwg_whitespace(url: &str) -> String {
+    let trimmed = url.trim_matches(|c: char| c <= ' ');
+    trimmed.chars().filter(|c| !matches!(c, '\t' | '\r' | '\n')).collect()
+}
+
+/// Extracts the host of a cleaned `http`/`https` URL even with missing slashes or backslashes
+/// (e.g. `https:blocked.test/`, `https:/blocked.test/`) so WHATWG parsing differentials cannot bypass policy.
+fn policy_web_host(cleaned: &str) -> Option<String> {
+    let (raw_scheme, rest) = cleaned.split_once(':')?;
+    let scheme = raw_scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let rest = rest.trim_start_matches(['/', '\\']);
+    let host = host_of(rest);
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+/// True only for `about:blank`, exact generated marker tabs, or the specific browser setup pages `hba` uses.
+fn is_exempt_url(lower: &str) -> bool {
+    if lower == "about:blank" {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("data:text/html,<title>hba ")
+        && let Some(hex) = rest.strip_suffix("</title>")
+    {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    for prefix in ["chrome://", "brave://", "edge://"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            if matches!(host, "version" | "extensions" | "inspect") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn canonicalize_pattern(entry: &str) -> String {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed == "*" {
+        return "*".to_owned();
+    }
+    if let Some(suffix) = trimmed.strip_prefix("*.") {
+        return format!("*.{}", canonicalize_host(suffix));
+    }
+    canonicalize_host(trimmed)
+}
+
+/// Normalizes a domain pattern or request host: strips IPv6 brackets and trailing dots,
+/// canonicalizes legacy IPv4 and IPv4-mapped IPv6 literals, and punycode-encodes Unicode labels.
+fn canonicalize_host(raw: &str) -> String {
+    let stripped = raw.trim().trim_end_matches('.');
+    let unbracketed = stripped.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(stripped);
+    let lower = unbracketed.to_ascii_lowercase();
+    if let Ok(v6) = lower.parse::<Ipv6Addr>() {
+        return v6.to_ipv4_mapped().map_or_else(|| v6.to_string(), |v4| v4.to_string());
+    }
+    if let Some(v4) = parse_whatwg_ipv4(&lower) {
+        return v4.to_string();
+    }
+    if lower.is_ascii() {
+        return lower;
+    }
+    unbracketed.split('.').map(encode_idna_label).collect::<Vec<_>>().join(".")
+}
+
+/// Parses standard and legacy WHATWG IPv4 encodings (integer, hex, octal, 1..4 dot-separated parts).
+fn parse_whatwg_ipv4(host: &str) -> Option<Ipv4Addr> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut nums = Vec::with_capacity(parts.len());
+    for part in &parts {
+        if part.is_empty() {
+            return None;
+        }
+        let val = if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            u64::from_str_radix(hex, 16).ok()?
+        } else if part.len() > 1 && part.starts_with('0') && part.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+            u64::from_str_radix(&part[1..], 8).ok()?
+        } else if part.bytes().all(|b| b.is_ascii_digit()) {
+            part.parse::<u64>().ok()?
+        } else {
+            return None;
+        };
+        nums.push(val);
+    }
+    let last = *nums.last()?;
+    for &n in &nums[..nums.len() - 1] {
+        if n > 255 {
+            return None;
+        }
+    }
+    let tail_bits = 8 * (5 - nums.len());
+    if tail_bits < 32 && last >= (1u64 << tail_bits) {
+        return None;
+    }
+    let mut ip: u32 = last as u32;
+    for (idx, &n) in nums[..nums.len() - 1].iter().enumerate() {
+        ip |= (n as u32) << (8 * (3 - idx));
+    }
+    Some(Ipv4Addr::from(ip))
+}
+
+/// Minimal RFC 3492 punycode encoder for a single Unicode domain label.
+fn encode_idna_label(label: &str) -> String {
+    const BASE: u32 = 36;
+    const TMIN: u32 = 1;
+    const TMAX: u32 = 26;
+    const SKEW: u32 = 38;
+    const DAMP: u32 = 700;
+    const INITIAL_BIAS: u32 = 72;
+    const INITIAL_N: u32 = 128;
+
+    if label.is_ascii() {
+        return label.to_ascii_lowercase();
+    }
+    let input: Vec<char> = label.chars().flat_map(char::to_lowercase).collect();
+    if input.iter().all(char::is_ascii) {
+        return input.into_iter().collect();
+    }
+
+    let mut out = String::from("xn--");
+    let mut handled = 0usize;
+    for &c in &input {
+        if c.is_ascii() {
+            out.push(c);
+            handled += 1;
+        }
+    }
+    let basic = handled;
+    if basic > 0 {
+        out.push('-');
+    }
+    let mut code_point = INITIAL_N;
+    let mut delta: u32 = 0;
+    let mut bias = INITIAL_BIAS;
+    let encode_digit = |digit: u32| -> char {
+        if digit < 26 { (b'a' + digit as u8) as char } else { (b'0' + (digit - 26) as u8) as char }
+    };
+    while handled < input.len() {
+        let Some(min_cp) = input.iter().map(|&ch| ch as u32).filter(|&cp| cp >= code_point).min() else { break };
+        let Some(step) = (min_cp - code_point).checked_mul((handled + 1) as u32) else {
+            return label.to_lowercase();
+        };
+        let Some(next_delta) = delta.checked_add(step) else { return label.to_lowercase() };
+        delta = next_delta;
+        code_point = min_cp;
+        for &ch in &input {
+            let cp = ch as u32;
+            if cp < code_point {
+                delta = delta.saturating_add(1);
+            } else if cp == code_point {
+                let mut quotient = delta;
+                let mut step_k = BASE;
+                loop {
+                    let threshold = if step_k <= bias {
+                        TMIN
+                    } else if step_k >= bias + TMAX {
+                        TMAX
+                    } else {
+                        step_k - bias
+                    };
+                    if quotient < threshold {
+                        break;
+                    }
+                    out.push(encode_digit(threshold + (quotient - threshold) % (BASE - threshold)));
+                    quotient = (quotient - threshold) / (BASE - threshold);
+                    step_k += BASE;
+                }
+                out.push(encode_digit(quotient));
+                let mut adapt = if handled == basic { delta / DAMP } else { delta / 2 };
+                adapt += adapt / (handled + 1) as u32;
+                let mut kb = 0;
+                while adapt > ((BASE - TMIN) * TMAX) / 2 {
+                    adapt /= BASE - TMIN;
+                    kb += BASE;
+                }
+                bias = kb + (((BASE - TMIN + 1) * adapt) / (adapt + SKEW));
+                delta = 0;
+                handled += 1;
+            }
+        }
+        delta += 1;
+        code_point += 1;
+    }
+    out
 }
 
 /// Matches lowercase `host` against a domain rule:
@@ -137,6 +335,32 @@ mod tests {
         assert!(policy.check_url("file:///etc/passwd").is_err());
         assert!(policy.check_url("about:blank").is_ok());
         assert!(policy.check_url("chrome://version").is_ok());
+        assert!(policy.check_url("chrome://settings").is_err());
+        assert!(policy.check_url("devtools://devtools/bundled/inspector.html").is_err());
+        assert!(policy.check_url("data:text/html,<title>hba 0123abcd</title>").is_ok());
+        assert!(policy.check_url("data:text/html,<title>hba </title><script>evil()</script>").is_err());
+
+        // blocked_domains only: still blocks non-http(s), missing-slash, whitespace, nested, IP & IDN forms.
+        let blocked = DomainPolicy::new(
+            vec![],
+            vec!["blocked.test".into(), "[::1]".into(), "127.0.0.1".into(), "münchen.de".into()],
+        );
+        assert!(blocked.check_url("  https://blocked.test/ ").is_err());
+        assert!(blocked.check_url("https:blocked.test/").is_err());
+        assert!(blocked.check_url("https:/blocked.test/").is_err());
+        assert!(blocked.check_url("https://bl\tocked.test/").is_err());
+        assert!(blocked.check_url("blob:https://blocked.test/123").is_err());
+        assert!(blocked.check_url("view-source:https://blocked.test/").is_err());
+        assert!(blocked.check_url("file:///etc/passwd").is_err());
+        assert!(blocked.check_url("javascript:alert(1)").is_err());
+        assert!(blocked.check_url("http://[::1]/").is_err());
+        assert!(blocked.check_url("http://[0:0:0:0:0:0:0:1]/").is_err());
+        assert!(blocked.check_url("http://[::ffff:127.0.0.1]/").is_err());
+        assert!(blocked.check_url("http://2130706433/").is_err());
+        assert!(blocked.check_url("http://127.1/").is_err());
+        assert!(blocked.check_url("http://0x7f000001/").is_err());
+        assert!(blocked.check_url("https://xn--mnchen-3ya.de/").is_err());
+        assert!(blocked.check_url("https://ok.test/").is_ok());
     }
 
     #[test]

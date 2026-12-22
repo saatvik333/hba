@@ -4,7 +4,14 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+static NEXT_RUN_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn next_run_id() -> u64 {
+    NEXT_RUN_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -49,14 +56,14 @@ pub struct State {
     metrics: Option<Reading>,
     trace: Option<Trace>,
     /// Session where `perf profile start` began sampling.
-    profile: Option<Arc<str>>,
+    profile: Option<(u64, Arc<str>)>,
     pub(super) coverage: Option<coverage::Run>,
 }
 
 impl State {
     /// Whether a CPU profile is recording on `session` (coverage must then leave the Profiler enabled).
     pub(super) fn profiling(&self, session: &str) -> bool {
-        self.profile.as_deref() == Some(session)
+        self.profile.as_ref().is_some_and(|(_, s)| &**s == session)
     }
 
     /// Clears state tied to a detached session, or all state when `session` is `None`.
@@ -68,7 +75,7 @@ impl State {
         if self.trace.as_ref().is_some_and(|t| matches(&t.session)) {
             self.trace = None;
         }
-        if self.profile.as_ref().is_some_and(matches) {
+        if self.profile.as_ref().is_some_and(|(_, s)| matches(s)) {
             self.profile = None;
         }
         if self.coverage.as_ref().is_some_and(|c| matches(&c.session)) {
@@ -88,6 +95,7 @@ struct Reading {
 
 #[derive(Debug)]
 struct Trace {
+    id: u64,
     session: Arc<str>,
     started: Instant,
     /// Set by `stop`; receives the stream handle of `Tracing.tracingComplete`.
@@ -250,12 +258,14 @@ fn metric_lines(values: &BTreeMap<String, f64>, previous: Option<(&BTreeMap<Stri
 /// refuses it, in a task of its own, so a client that hangs up leaves it recording and recorded.
 async fn begin_trace(page: &Arc<Page>) -> Result<()> {
     let session = page.session()?;
+    let trace_id = next_run_id();
     {
         let mut state = page.devtools.lock().expect("devtools lock");
         if state.trace.is_some() {
             bail!("a trace is already recording on this tab; `hba perf trace stop FILE` saves it");
         }
-        state.trace = Some(Trace { session: Arc::clone(&session), started: Instant::now(), complete: None });
+        state.trace =
+            Some(Trace { id: trace_id, session: Arc::clone(&session), started: Instant::now(), complete: None });
     }
     let page = Arc::clone(page);
     to_completion(async move {
@@ -267,7 +277,10 @@ async fn begin_trace(page: &Arc<Page>) -> Result<()> {
         });
         let started = page.cdp.send("Tracing.start", params, Some(&session)).await;
         if started.is_err() {
-            page.devtools.lock().expect("devtools lock").trace = None;
+            let mut state = page.devtools.lock().expect("devtools lock");
+            if state.trace.as_ref().is_some_and(|t| t.id == trace_id) {
+                state.trace = None;
+            }
         }
         started.context("starting the trace (is DevTools recording a performance profile?)")
     })
@@ -275,11 +288,14 @@ async fn begin_trace(page: &Arc<Page>) -> Result<()> {
 }
 
 async fn trace_stop(cx: &mut Cx<'_>, page: &Arc<Page>, path: Option<&Path>) -> Result<()> {
-    let (session, started) = {
+    let (trace_id, session, started) = {
         let state = page.devtools.lock().expect("devtools lock");
         let trace =
             state.trace.as_ref().context("no trace is recording on this tab; `hba perf trace start` begins one")?;
-        (Arc::clone(&trace.session), trace.started)
+        if trace.complete.is_some() {
+            bail!("this trace is already stopping");
+        }
+        (trace.id, Arc::clone(&trace.session), trace.started)
     };
     let path = output_path(cx, path, "trace", "json")?;
     let name = cx.config()?.browser.name();
@@ -293,6 +309,9 @@ async fn trace_stop(cx: &mut Cx<'_>, page: &Arc<Page>, path: Option<&Path>) -> R
         let complete = {
             let mut state = page.devtools.lock().expect("devtools lock");
             let trace = state.trace.as_mut().context("the trace was stopped meanwhile")?;
+            if trace.id != trace_id || trace.complete.is_some() {
+                bail!("the trace is already stopping or was replaced");
+            }
             let (sender, receiver) = oneshot::channel();
             trace.complete = Some(sender);
             receiver
@@ -312,7 +331,12 @@ async fn trace_stop(cx: &mut Cx<'_>, page: &Arc<Page>, path: Option<&Path>) -> R
             crate::media::save_stream(&page.cdp, &session, &stream, file, &tmp_path).await
         }
         .await;
-        page.devtools.lock().expect("devtools lock").trace = None;
+        {
+            let mut state = page.devtools.lock().expect("devtools lock");
+            if state.trace.as_ref().is_some_and(|t| t.id == trace_id) {
+                state.trace = None;
+            }
+        }
         match saved {
             Ok(written) => {
                 std::fs::rename(&tmp_path, &saved_to).with_context(|| format!("writing {}", saved_to.display()))?;
@@ -339,12 +363,13 @@ async fn trace_stop(cx: &mut Cx<'_>, page: &Arc<Page>, path: Option<&Path>) -> R
 /// task of its own, so a client that hangs up leaves it sampling and recorded.
 async fn begin_profile(page: &Arc<Page>) -> Result<()> {
     let session = page.session()?;
+    let profile_id = next_run_id();
     {
         let mut state = page.devtools.lock().expect("devtools lock");
         if state.profiling(&session) {
             bail!("a CPU profile is already recording on this tab; `hba perf profile stop FILE` saves it");
         }
-        state.profile = Some(Arc::clone(&session));
+        state.profile = Some((profile_id, Arc::clone(&session)));
     }
     let page = Arc::clone(page);
     to_completion(async move {
@@ -361,7 +386,9 @@ async fn begin_profile(page: &Arc<Page>) -> Result<()> {
         if started.is_err() {
             let covering = {
                 let mut state = page.devtools.lock().expect("devtools lock");
-                state.profile = None;
+                if state.profile.as_ref().is_some_and(|(id, _)| *id == profile_id) {
+                    state.profile = None;
+                }
                 state.coverage.as_ref().is_some_and(|c| c.session == session)
             };
             if !covering {
@@ -385,7 +412,7 @@ async fn profile_stop(cx: &mut Cx<'_>, page: &Arc<Page>, path: Option<&Path>) ->
     let (page, saved_to) = (Arc::clone(page), path.clone());
     // Its own task, so a client that hangs up still gets the profile saved and the Profiler off.
     let raw = to_completion(async move {
-        let session = page
+        let (_, session) = page
             .devtools
             .lock()
             .expect("devtools lock")

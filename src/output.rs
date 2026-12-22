@@ -171,14 +171,6 @@ fn date(days: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-/// Creates or empties `path`, and the directories above it.
-pub fn create(path: &Path) -> anyhow::Result<std::fs::File> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    }
-    std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))
-}
-
 /// Creates or replaces `path`, and the directories above it, as a brand-new inode only its owner
 /// can read and write (never following symlinks), for files holding secrets.
 pub fn create_private(path: &Path) -> std::io::Result<std::fs::File> {

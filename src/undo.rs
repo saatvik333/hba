@@ -53,11 +53,17 @@ impl Undo {
         Self(Mutex::new(Some(Box::pin(undo))))
     }
 
-    /// Runs the undo now and waits for it. The undo is a task of its own, so a command cancelled
-    /// while waiting does not cut it short.
+    /// Runs the undo now and waits for it. The undo is a tracked task of its own, so a command
+    /// cancelled while waiting does not cut it short or release the session lock before it finishes.
     pub async fn finish(mut self) {
         if let Some(undo) = self.take() {
-            let _ = tokio::spawn(undo).await;
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            let handle = tokio::spawn(async move {
+                undo.await;
+                let _ = done_tx.send(());
+            });
+            track(handle);
+            let _ = done_rx.await;
         }
     }
 
@@ -119,6 +125,21 @@ mod tests {
         counting(&runs).disarm();
         tokio::task::yield_now().await;
         assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn scope_waits_for_cancelled_finish_before_returning() {
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_in_task = Arc::clone(&finished);
+        scope(async move {
+            let guard = Undo::new(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                finished_in_task.store(true, Ordering::SeqCst);
+            });
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(5), guard.finish()).await;
+        })
+        .await;
+        assert!(finished.load(Ordering::SeqCst));
     }
 
     #[tokio::test]

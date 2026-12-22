@@ -38,10 +38,16 @@ pub fn note_earlier(text: &mut String, earlier: usize, noun: &str) {
     }
 }
 
-/// Runs `work` as a task of its own and waits for it. The daemon drops a command whose client
-/// hangs up; the task still runs to its end, so what it switches on or off is not left half done.
+/// Runs `work` as a tracked task of its own and waits for it. The daemon drops a command whose
+/// client hangs up; the task still runs to its end and [`crate::undo::scope`] waits for it before
+/// releasing the session lock.
 pub async fn to_completion<T: Send + 'static>(work: impl Future<Output = Result<T>> + Send + 'static) -> Result<T> {
-    tokio::spawn(work).await?
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(async move {
+        let _ = done_tx.send(work.await);
+    });
+    crate::undo::track(handle);
+    done_rx.await.unwrap_or_else(|_| Err(anyhow::anyhow!("task ended without returning a result")))
 }
 
 /// Refuses a file given to a recording's `start`: it goes with `stop` (e.g. `perf trace stop`).

@@ -60,6 +60,7 @@ struct Frame {
     session: Arc<str>,
     parent: Option<String>,
     seq: u32,
+    generation: u64,
     world: Option<World>,
 }
 
@@ -132,6 +133,8 @@ type Readiness = Option<Result<(), String>>;
 struct State {
     primary: Option<Arc<str>>,
     page_target: Option<String>,
+    /// True while an activated prerender's frame tree and URL have not yet been adopted.
+    swapping: bool,
     /// Page targets attached under the tab: target id → (session, is prerender).
     pages: HashMap<String, (Arc<str>, bool)>,
     main_frame: Option<String>,
@@ -249,7 +252,13 @@ pub struct Mark {
 }
 
 impl Page {
-    pub async fn attach(cdp: Cdp, source: Arc<Source>, humanize: Humanize, tab: &str) -> Result<Arc<Self>> {
+    pub async fn attach(
+        cdp: Cdp,
+        source: Arc<Source>,
+        humanize: Humanize,
+        domain_policy: crate::policy::DomainPolicy,
+        tab: &str,
+    ) -> Result<Arc<Self>> {
         let attached: Attached = cdp
             .call("Target.attachToTarget", json!({"targetId": tab, "flatten": true}), None)
             .await
@@ -282,7 +291,7 @@ impl Page {
             devtools: Mutex::default(),
             permissions: Mutex::default(),
             fetch_gate: tokio::sync::Mutex::new(()),
-            domain_policy: Mutex::default(),
+            domain_policy: Mutex::new(domain_policy),
         });
         // A command cancelled before the page is ready lets go of the tab again.
         let undo = Undo::new({
@@ -497,9 +506,16 @@ impl Page {
         state.last_snapshot = Some(Baseline { loader: state.loader.clone(), options, scope, lines });
     }
 
-    /// Records that refs in `world`'s frame now come from this document.
+    /// Records that refs in `world`'s frame now come from this document, unless the frame detached,
+    /// navigated, or swapped sessions while the snapshot was in flight.
     pub fn note_snapshot(&self, world: &World) {
-        self.state().snapshotted.insert(world.frame.clone(), world.context);
+        let mut state = self.state();
+        let matches = state.frames.get(&world.frame).is_some_and(|frame| {
+            frame.world.as_ref().is_some_and(|cur| cur.context == world.context && cur.session == world.session)
+        });
+        if matches {
+            state.snapshotted.insert(world.frame.clone(), world.context);
+        }
     }
 
     /// `hba`'s world in `frame` if the frame's last snapshot came from it. Refs of any other
@@ -549,7 +565,11 @@ impl Page {
     }
 
     pub fn is_local(&self) -> bool {
-        crate::console::is_local_url(&self.url())
+        let state = self.state();
+        if state.swapping {
+            return false;
+        }
+        crate::console::is_local_url(&state.url)
     }
 
     /// Whether input on this page should look human.
@@ -800,7 +820,15 @@ pub(crate) mod tests {
     pub(crate) async fn attached_page() -> (Arc<Page>, Cdp, Received) {
         let (url, received) = fake_browser().await;
         let (cdp, _browser_events) = Cdp::connect(&url).await.expect("connect");
-        let page = Page::attach(cdp.clone(), Arc::new(Source::new()), Humanize::Never, "T").await.expect("attach");
+        let page = Page::attach(
+            cdp.clone(),
+            Arc::new(Source::new()),
+            Humanize::Never,
+            crate::policy::DomainPolicy::default(),
+            "T",
+        )
+        .await
+        .expect("attach");
         (page, cdp, received)
     }
 
@@ -851,7 +879,13 @@ pub(crate) mod tests {
         let (url, received) = fake_browser().await;
         let (cdp, _browser_events) = Cdp::connect(&url).await.expect("connect");
         steer(&cdp, "Test.hold", json!({"method": "Target.setAutoAttach"})).await;
-        let attach = Page::attach(cdp.clone(), Arc::new(Source::new()), Humanize::Never, "T");
+        let attach = Page::attach(
+            cdp.clone(),
+            Arc::new(Source::new()),
+            Humanize::Never,
+            crate::policy::DomainPolicy::default(),
+            "T",
+        );
         assert!(tokio::time::timeout(Duration::from_millis(100), attach).await.is_err(), "the page never got ready");
         assert!(eventually(|| sessions_of(&received, "Target.detachFromTarget").contains(&"tab".to_owned())).await);
     }
@@ -861,7 +895,14 @@ pub(crate) mod tests {
         let (url, received) = fake_browser().await;
         let (cdp, _browser_events) = Cdp::connect(&url).await.expect("connect");
         steer(&cdp, "Test.fail", json!({"method": "Page.enable", "message": "Page.enable failed"})).await;
-        let attach = Page::attach(cdp.clone(), Arc::new(Source::new()), Humanize::Never, "T").await;
+        let attach = Page::attach(
+            cdp.clone(),
+            Arc::new(Source::new()),
+            Humanize::Never,
+            crate::policy::DomainPolicy::default(),
+            "T",
+        )
+        .await;
         let error = attach.err().expect("a page without its frame tree is no page to drive");
         assert!(format!("{error:#}").contains("Page.enable failed"), "{error:#}");
         assert!(sessions_of(&received, "Target.detachFromTarget").contains(&"tab".to_owned()));

@@ -176,7 +176,13 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
 /// configured domain policy) match.
 pub async fn apply(page: &Page) -> Result<()> {
     let _gate = page.fetch_gate.lock().await;
+    apply_locked(page).await
+}
+
+/// Applies the current rules and domain policy while the caller already holds `page.fetch_gate`.
+pub async fn apply_locked(page: &Page) -> Result<()> {
     let params = fetch_params(page);
+    let has_policy = page.domain_policy().is_active();
     let primary = page.session()?;
     let sessions = page.sessions();
     let params = params.as_ref();
@@ -188,8 +194,8 @@ pub async fn apply(page: &Page) -> Result<()> {
         (session, result)
     });
     for (session, result) in join_all(calls).await {
-        // Frames come and go; only the page itself must take the rules.
-        if *session == primary {
+        // When a domain policy is active, fail closed on every session so iframes cannot bypass it.
+        if *session == primary || has_policy {
             result.context("updating request interception")?;
         }
     }
@@ -197,12 +203,17 @@ pub async fn apply(page: &Page) -> Result<()> {
 }
 
 /// Enables interception on a newly attached page or frame session when rules or domain policy exist.
-pub async fn on_session(page: &Page, session: &str) {
+pub async fn on_session(page: &Page, session: &str) -> Result<()> {
     let _gate = page.fetch_gate.lock().await;
+    let has_policy = page.domain_policy().is_active();
     let Some(params) = fetch_params(page) else {
-        return;
+        return Ok(());
     };
-    page.cdp.send("Fetch.enable", params, Some(session)).await.ok();
+    let result = page.cdp.send("Fetch.enable", params, Some(session)).await;
+    if has_policy {
+        result.context("enabling domain-policy request interception")?;
+    }
+    Ok(())
 }
 
 fn fetch_params(page: &Page) -> Option<Value> {
