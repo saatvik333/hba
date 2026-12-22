@@ -1,5 +1,7 @@
 /target/
 *.log
 *.har
+*.cpuprofile
+*.heapsnapshot
 __pycache__/
 *.py[cod]

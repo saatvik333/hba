@@ -256,10 +256,23 @@ pub fn on_event(page: &Page, event: &Event) {
     if event.method != "Fetch.requestPaused" {
         return;
     }
-    let Ok(paused) = event.parse::<Paused>() else {
+    let Some(session) = event.session.clone() else {
         return;
     };
-    let Some(session) = event.session.clone() else {
+    let Ok(paused) = event.parse::<Paused>() else {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct IdOnly {
+            request_id: String,
+        }
+        if let Ok(IdOnly { request_id }) = event.parse::<IdOnly>() {
+            drop(page.cdp.start(
+                "Fetch.continueRequest",
+                &json!({"requestId": request_id}),
+                Some(&session),
+                crate::cdp::CALL_TIMEOUT,
+            ));
+        }
         return;
     };
     let blocked_by_policy = paused.resource_type.as_deref() == Some("Document")

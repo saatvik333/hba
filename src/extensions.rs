@@ -715,10 +715,11 @@ async fn in_world(page: &Arc<Page>, extension: &str, code: &str, timeout: Durati
             crate::page::evaluate_on(&page.cdp, &session, Some(context), code, false, timeout).await
         })
         .await;
-    // A page showing a dialog answers nothing until it closes; dropping the guard leaves the
-    // undo running in the background.
+    // A page showing a dialog answers nothing until it closes; spawn detached so undo::scope
+    // does not stall waiting for it.
     if page.dialog().is_some() {
-        drop(disable);
+        disable.disarm();
+        tokio::spawn(disable_runtime(Arc::clone(page), Arc::clone(&session)));
     } else {
         disable.finish().await;
     }

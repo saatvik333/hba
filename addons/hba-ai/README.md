@@ -50,7 +50,7 @@ Global `hba` flags (`-s`, `-p`, `-T`, `--json`, `--timeout`, `--no-settle`, `--b
 
 ## Configuration (`~/.config/hba/ai.toml`)
 
-Defaults strictly to free tier (`gemini-4-helium` + `gemini-decision-2` with automatic fallback on 503/429). Paid models are blocked unless you opt in with `--paid` or `tier = "paid"`.
+Defaults strictly to free tier (`gemini-4-helium` + `gemini-decision-2` with automatic fallback on 503/429). `fallback_models = []` disables retries. Paid models are blocked unless you opt in with `--paid` or `tier = "paid"`.
 
 ```toml
 tier = "free" # or "paid"

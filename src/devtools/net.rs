@@ -148,7 +148,15 @@ fn list(cx: &mut Cx<'_>, page: &Page, filter: &Filter, last: usize) -> Result<()
     if lines.is_empty() && earlier == 0 {
         text.push_str(if total == 0 { "no requests since hba attached to this tab\n" } else { "no requests match\n" });
     }
-    crate::inspect::emit_budgeted(cx, &text, BUDGET, "network", "log", "use -f, --type, --failed or -n to narrow it")
+    crate::inspect::emit_untrusted_budgeted(
+        cx,
+        &text,
+        BUDGET,
+        "network",
+        "log",
+        "use -f, --type, --failed or -n to narrow it",
+        &page.url(),
+    )
 }
 
 fn show(cx: &mut Cx<'_>, page: &Page, id: &str) -> Result<()> {
@@ -162,7 +170,8 @@ fn show(cx: &mut Cx<'_>, page: &Page, id: &str) -> Result<()> {
         cx.say(serde_json::to_string(&json)?);
         return Ok(());
     }
-    cx.say(describe(&request));
+    let text = describe(&request);
+    cx.say_untrusted(&text, &request.url);
     Ok(())
 }
 
@@ -445,7 +454,7 @@ fn is_header_name(name: &str) -> bool {
 }
 
 fn has_ctl(value: &str) -> bool {
-    value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+    value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
 }
 
 fn mock(status: u16, content: &Content, content_type: Option<String>, extra: &[String]) -> Result<Mock> {
@@ -617,12 +626,13 @@ async fn har_stop(cx: &mut Cx<'_>, page: &Page, path: Option<&Path>) -> Result<(
             continue;
         }
         let fetched = join_all(batch.iter().map(|&i| fetch_body(page, &recording.requests[i], left))).await;
-        let late = Instant::now() >= deadline;
         for (&i, result) in batch.iter().zip(fetched) {
             match result {
                 Ok(body) => bodies[i] = (body.decoded_len() <= HAR_BODY_LIMIT).then_some(body),
-                Err(_) if late => missed += 1,
-                // Helium no longer holds it.
+                // Helium no longer holds it (protocol error).
+                Err(error) if error.is::<crate::cdp::ProtocolError>() => {}
+                Err(error) if error.to_string().to_ascii_lowercase().contains("timed out") => missed += 1,
+                Err(_) if Instant::now() >= deadline => missed += 1,
                 Err(_) => {}
             }
         }

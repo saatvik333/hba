@@ -27,6 +27,23 @@ struct DetachedEvent {
     session_id: String,
 }
 
+fn drop_frame_subtree(state: &mut super::State, root: String) {
+    let mut drop_ids = std::collections::HashSet::new();
+    drop_ids.insert(root);
+    loop {
+        let before = drop_ids.len();
+        for (id, frame) in &state.frames {
+            if frame.parent.as_deref().is_some_and(|p| drop_ids.contains(p)) {
+                drop_ids.insert(id.clone());
+            }
+        }
+        if drop_ids.len() == before {
+            break;
+        }
+    }
+    state.drop_frames(|id, _| drop_ids.contains(id));
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FrameAttached {
@@ -241,7 +258,7 @@ impl Page {
                 if let Ok(detached) = event.parse::<FrameDetached>()
                     && detached.reason != "swap"
                 {
-                    self.state().drop_frames(|id, _| id == detached.frame_id);
+                    drop_frame_subtree(&mut self.state(), detached.frame_id);
                 }
             }
             "Page.navigatedWithinDocument" => {
@@ -601,6 +618,9 @@ impl Page {
             world: None,
         });
         let fresh = entry.seq == next;
+        if entry.parent.is_none() {
+            entry.parent.clone_from(&frame.parent_id);
+        }
         // The session that commits the document hosts the frame now: an out-of-process frame
         // that moved back into its parent's process must not go when its old session does.
         entry.session = Arc::clone(session);

@@ -234,7 +234,7 @@ a quick viewport capture and fails within about 4 s if the browser does not draw
 
 ## Performance
 
-Measured with hba 0.1.0 against the author's Helium 156 (97 open tabs, window on another
+Measured historically with hba 0.1.0 against the author's Helium 156 (97 open tabs, window on another
 workspace) with the release build; times include the client process.
 
 | Command | Time |
@@ -255,7 +255,7 @@ websites, moving the pointer like a person. The daemon uses one thread and about
 
 | Module | Role |
 | --- | --- |
-| `main`, `cli`, `client`, `ipc`, `commands`, `output` | Entry point, arguments, client process, socket protocol, dispatch, output formatting and private files |
+| `main`, `cli`, `client`, `ipc`, `commands`, `addon`, `output` | Entry point, arguments, client process, socket protocol, dispatch, optional `hba ai` add-on launcher, output formatting and private files |
 | `daemon`, `session`, `config`, `policy`, `trace`, `undo` | Daemon, sessions and tab ownership, configuration, opt-in guardrails, timing log, cleanup that survives cancelled commands |
 | `endpoint`, `cdp`, `browser`, `profiles`, `niri` | Endpoint discovery and verification, protocol transport, targets and contexts, profiles, window focus |
 | `page`, `injected`, `snapshot` | Attached tab, isolated worlds and the Playwright engine, snapshots |

@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -247,6 +248,13 @@ def hba_bin() -> str:
     return os.environ.get("HBA_BIN") or "hba"
 
 
+def _truncate_err(text: str, limit: int = 500) -> str:
+    clean = text.replace("\r", " ").strip()
+    if len(clean) <= limit:
+        return clean
+    return clean[:limit] + "... [truncated]"
+
+
 def run_cmd(cmd: list[str], stdin_text: str | None = None, timeout: float | None = None) -> str:
     limit = _timeout_budget(30.0) if timeout is None else timeout
     try:
@@ -266,7 +274,7 @@ def run_cmd(cmd: list[str], stdin_text: str | None = None, timeout: float | None
         print(f"{prog_name()}: command timed out after {limit:.1f}s ({cmd[0]})", file=sys.stderr)
         sys.exit(124)
     if res.returncode != 0:
-        err = res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}"
+        err = _truncate_err(res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}")
         print(f"{prog_name()}: command failed ({cmd[0]}): {err}", file=sys.stderr)
         sys.exit(_exit_code(res.returncode))
     return res.stdout
@@ -421,7 +429,7 @@ def run_compress(
         if not (allow_fallback and is_transient_error(err)):
             break
 
-    print(f"{prog_name()}: command failed (gemini-api): {last_err}", file=sys.stderr)
+    print(f"{prog_name()}: command failed (gemini-api): {_truncate_err(last_err)}", file=sys.stderr)
     sys.exit(last_code)
 
 
@@ -674,11 +682,32 @@ def parse_expectations(specs: list[str]) -> list[tuple[str, str, float]]:
     return parsed
 
 
+TRANSIENT_HTTP_RE = re.compile(r"\b(?:429|502|503|504)\b")
+TRANSIENT_STATUSES = {"UNAVAILABLE", "RESOURCE_EXHAUSTED", "SERVICE_UNAVAILABLE", "DEADLINE_EXCEEDED", "INTERNAL"}
+
+
 def is_transient_error(err: str) -> bool:
-    low = err.lower()
+    stripped = err.strip()
+    if stripped.startswith("{"):
+        try:
+            obj = json.loads(stripped)
+            if isinstance(obj, dict):
+                detail = obj.get("error", obj)
+                if isinstance(detail, dict):
+                    code = detail.get("code")
+                    if code in (429, 502, 503, 504):
+                        return True
+                    status = str(detail.get("status", "")).upper()
+                    if status in TRANSIENT_STATUSES:
+                        return True
+        except json.JSONDecodeError:
+            pass
+    low = stripped.lower()
+    if TRANSIENT_HTTP_RE.search(stripped):
+        return True
     return any(
         tok in low
-        for tok in ("503", "429", "service_unavailable", "resource_exhausted", "high demand", "timeout")
+        for tok in ("service_unavailable", "resource_exhausted", "high demand", "timed out", "timeout", "unavailable")
     )
 
 
@@ -739,7 +768,7 @@ def run_decide(
         if not (allow_fallback and is_transient_error(err)):
             break
 
-    print(f"{prog_name()}: command failed (gemini-api): {last_err}", file=sys.stderr)
+    print(f"{prog_name()}: command failed (gemini-api): {_truncate_err(last_err)}", file=sys.stderr)
     sys.exit(last_code)
 
 
@@ -753,11 +782,21 @@ def cmd_gate(args: argparse.Namespace, cfg: dict) -> int:
     allow_fallback = args.model is None
 
     tmp_shot: Path | None = None
+    prev_sigterm = None
     try:
         if args.shot or args.diff:
-            fd, name = tempfile.mkstemp(prefix="hba-ai-gate-", suffix=".png")
+            xdg_rt = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+            shot_dir = xdg_rt if (xdg_rt and Path(xdg_rt).is_dir() and Path(xdg_rt).is_absolute()) else None
+            fd, name = tempfile.mkstemp(prefix="hba-ai-gate-", suffix=".png", dir=shot_dir)
             os.close(fd)
             tmp_shot = Path(name)
+
+            def _cleanup_on_term(_signum: int, _frame: object) -> None:
+                if tmp_shot is not None:
+                    tmp_shot.unlink(missing_ok=True)
+                sys.exit(143)
+
+            prev_sigterm = signal.signal(signal.SIGTERM, _cleanup_on_term)
             shot_cmd = [hba_bin(), *hba_global_flags(args), "shot", str(tmp_shot)]
             if args.diff:
                 shot_cmd.append(f"--diff={args.diff}")
@@ -768,6 +807,8 @@ def cmd_gate(args: argparse.Namespace, cfg: dict) -> int:
             raw = piped if piped is not None else run_cmd([hba_bin(), *hba_global_flags(args), "snap", "-i", "-c"])
             out = run_decide(gemini_cli, model, body, stdin_text=raw, allow_fallback=allow_fallback)
     finally:
+        if prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
         if tmp_shot and tmp_shot.exists():
             tmp_shot.unlink(missing_ok=True)
 

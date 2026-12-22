@@ -481,7 +481,7 @@ fn record_inner(log: &mut Log, event: &Event, from_detached: bool) {
             let Ok(thrown) = event.parse::<Thrown>() else {
                 return;
             };
-            if log.captured(thrown.timestamp) {
+            if !from_detached && log.captured(thrown.timestamp) {
                 return;
             }
             let details = thrown.exception_details;
@@ -518,7 +518,7 @@ fn record_inner(log: &mut Log, event: &Event, from_detached: bool) {
                 return;
             };
             // Failed loads are in the network log already (`hba net --failed`), favicons included.
-            if entry.source == "network" || log.captured(entry.timestamp) {
+            if entry.source == "network" || (!from_detached && log.captured(entry.timestamp)) {
                 return;
             }
             let level = match entry.level.as_str() {

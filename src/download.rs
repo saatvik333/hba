@@ -208,9 +208,31 @@ async fn move_file(from: &Path, to: &Path) -> Result<()> {
     }
     match tokio::fs::rename(from, to).await {
         Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
-            tokio::fs::copy(from, to)
-                .await
-                .with_context(|| format!("copying {} to {}", from.display(), to.display()))?;
+            if matches!(std::fs::symlink_metadata(to), Ok(meta) if meta.file_type().is_symlink()) {
+                bail!("refusing to overwrite symlink {}", to.display());
+            }
+            let tmp = crate::output::temp_sibling(to);
+            let copy = async {
+                use tokio::io::AsyncWriteExt as _;
+                let mut src =
+                    tokio::fs::File::open(from).await.with_context(|| format!("opening {} to copy", from.display()))?;
+                let dst = crate::output::create_private(&tmp)
+                    .with_context(|| format!("creating temp file {}", tmp.display()))?;
+                let mut dst = tokio::fs::File::from_std(dst);
+                tokio::io::copy(&mut src, &mut dst)
+                    .await
+                    .with_context(|| format!("copying {} to {}", from.display(), to.display()))?;
+                dst.flush().await.with_context(|| format!("flushing {}", tmp.display()))?;
+                drop(dst);
+                tokio::fs::rename(&tmp, to)
+                    .await
+                    .with_context(|| format!("moving {} to {}", tmp.display(), to.display()))
+            }
+            .await;
+            if copy.is_err() {
+                let _ = tokio::fs::remove_file(&tmp).await;
+            }
+            copy?;
             tokio::fs::remove_file(from).await.with_context(|| format!("removing {}", from.display()))
         }
         result => result.with_context(|| format!("moving {} to {}", from.display(), to.display())),

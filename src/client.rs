@@ -110,11 +110,7 @@ fn exchange(mut stream: UnixStream, line: &str, runtime: &Path) -> Result<Reply>
 
 /// What `daemon status` and `daemon stop` say when no daemon answers.
 fn no_daemon(runtime: &Path) -> &'static str {
-    if daemon_locked(runtime) {
-        "the daemon is stopping: it exits once its commands finish"
-    } else {
-        "no daemon running"
-    }
+    if daemon_locked(runtime) { "the daemon is starting or stopping" } else { "no daemon running" }
 }
 
 /// Starts a daemon and connects once it listens.

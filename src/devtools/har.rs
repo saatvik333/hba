@@ -242,9 +242,13 @@ fn set_cookie(line: &str, now: f64) -> Option<Value> {
         } else if key.eq_ignore_ascii_case("domain") {
             cookie["domain"] = json!(value);
         } else if key.eq_ignore_ascii_case("expires") {
-            expires = cookie_date(value);
+            if let Some(parsed) = cookie_date(value) {
+                expires = Some(parsed);
+            }
         } else if key.eq_ignore_ascii_case("max-age") {
-            max_age = value.parse::<i64>().ok().filter(|_| !value.starts_with('+'));
+            if let Some(parsed) = value.parse::<i64>().ok().filter(|_| !value.starts_with('+')) {
+                max_age = Some(parsed.max(0));
+            }
         } else if key.eq_ignore_ascii_case("httponly") {
             cookie["httpOnly"] = json!(true);
         } else if key.eq_ignore_ascii_case("secure") {

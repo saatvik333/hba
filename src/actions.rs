@@ -509,8 +509,14 @@ pub async fn set_checked(cx: &mut Cx<'_>, args: TargetArg, checked: bool) -> Res
     let mark = page.mark();
     reach(&page, &element, point, false).await?;
     input::click(&page, crate::cli::MouseButton::Left, 1, 0, page.human()).await?;
-    if state(Arc::clone(&page), element.clone()).await? != checked {
-        bail!("clicking {} did not make it {verb}", element.label);
+    if page.dialog().is_some() {
+        return after_with(cx, &browser, &page, &mark, watch, false, cmd_deadline.left()).await;
+    }
+    match state(Arc::clone(&page), element.clone()).await {
+        Ok(now) if now == checked => {}
+        Ok(_) => bail!("clicking {} did not make it {verb}", element.label),
+        Err(error) if crate::inspect::retryable(&error) || page.dialog().is_some() => {}
+        Err(error) => return Err(error),
     }
     cx.say(format!("{verb} {}", element.label));
     after_with(cx, &browser, &page, &mark, watch, false, cmd_deadline.left()).await

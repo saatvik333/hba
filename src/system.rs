@@ -71,7 +71,7 @@ async fn relaunch(
     // A port on its command line (how Chrome gets one) is in no flags file: the new start keeps it.
     let port = endpoint::flag_port(pid);
     cdp.send("Browser.close", json!({}), None).await.ok();
-    while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+    while process_alive(pid) {
         if tokio::time::Instant::now() >= deadline {
             bail!("{name} did not exit; a dialog (e.g. unsaved form) may be blocking it");
         }
@@ -96,6 +96,16 @@ async fn relaunch(
         endpoint::launch(&config, &reopen(dir))?;
     }
     Ok(())
+}
+
+fn process_alive(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some((_, rest)) = stat.rsplit_once(") ") else {
+        return false;
+    };
+    !matches!(rest.chars().next(), Some('Z' | 'X'))
 }
 
 pub fn daemon(cx: &mut Cx<'_>, op: DaemonOp) {

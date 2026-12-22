@@ -10,7 +10,7 @@ and stop to ask the user only where a step says so. Tell the user what you did a
 - `uname -s` must print `Linux`. Otherwise stop: `hba` supports Linux only.
 - Find the browser: Helium is `command -v helium-browser || ls /opt/helium-browser-bin/helium`,
   Chrome is `command -v google-chrome-stable`, Brave is `command -v brave`, Chromium is
-  `command -v chromium`, Edge is `command -v microsoft-edge`, Vivaldi is `command -v vivaldi`,
+  `command -v chromium`, Edge is `command -v microsoft-edge-stable`, Vivaldi is `command -v vivaldi-stable`,
   Opera is `command -v opera`. Use Helium when it is installed. If only another Chromium browser
   is installed, **ask the user** which browser `hba` should drive (or set `browser = "auto"`). If
   none is, stop and tell the user to install Helium from https://helium.computer/.
@@ -60,6 +60,8 @@ For Brave, also tell `hba` which browser to drive (Brave support is untested):
 config="${XDG_CONFIG_HOME:-$HOME/.config}/hba/config.toml"
 mkdir -p "$(dirname "$config")" && { grep -q '^browser' "$config" 2>/dev/null || echo 'browser = "brave"' >> "$config"; }
 ```
+
+**Chromium, Edge, Vivaldi, and Opera** (untested defaults): set `browser = "chromium"` / `"edge"` / `"vivaldi"` / `"opera"` in `~/.config/hba/config.toml` and pass `--remote-debugging-port=9222` (via the matching `*-flags.conf` file listed in `docs/configuration.md`) or enable the remote debugging switch at `chrome://inspect/#remote-debugging` (`edge://inspect/#remote-debugging` for Edge).
 
 **Chrome**: Chrome ignores `--remote-debugging-port` on the user's own profile, and the flag even
 keeps remote debugging off there, so do not add it to `chrome-flags.conf` (remove it if it is

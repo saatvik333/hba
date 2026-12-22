@@ -3,8 +3,8 @@
 `hba` needs no configuration for Helium with its default data directory and `helium-browser` on
 `PATH`. For Chrome or Brave, set `browser`. Settings come from `$XDG_CONFIG_HOME/hba/config.toml`
 (or the file named by `HBA_CONFIG`) and from `HBA_*` variables; a variable overrides the file. The
-daemon rereads them before each command: a different `browser` or `user_data_dir` reconnects, and
-`humanize` and `launcher` apply at their next use. When `hba` launches or relaunches the browser
+daemon rereads them before each command: a different `browser`, `user_data_dir`, `process`, or `HBA_CDP` reconnects, and
+`humanize`, `launcher`, and policy settings apply at their next use. When `hba` launches or relaunches the browser
 with a `user_data_dir` that is not its default, it passes `--user-data-dir`; `hba browser restart`
 keeps a `--remote-debugging-port` from the old command line.
 
@@ -22,14 +22,15 @@ variable stops the command with an error naming the file, key or variable.
 | `settle_ms` | `HBA_SETTLE_MS` | `100` | DOM-quiet wait in milliseconds after input actions (0–10000). `0` or `--no-settle` skips the quiet wait for faster multi-step flows. |
 | `allowed_domains` | `HBA_ALLOWED_DOMAINS` | `[]` | Optional allowlist of host patterns (`example.com`, `*.example.com`, `*`). Empty allows all hosts. Comma-separated in `HBA_ALLOWED_DOMAINS`. |
 | `blocked_domains` | `HBA_BLOCKED_DOMAINS` | `[]` | Optional denylist of host patterns (overrides `allowed_domains`). Enforced on navigations and `Document` requests. |
-| `deny_commands` | `HBA_DENY_COMMANDS` | `[]` | Optional list of top-level command names to refuse (e.g. `["cdp", "cookies"]`). Enforced for direct calls and `hba run`. |
-| `content_boundaries` | `HBA_CONTENT_BOUNDARIES` | `false` | Wrap untrusted page-derived output in random-nonce boundary markers (`<<<HBA_UNTRUSTED_CONTENT_...>>>`). Same as `--boundaries`. |
+| `deny_commands` | `HBA_DENY_COMMANDS` | `[]` | Optional list of top-level command names to refuse (e.g. `["cdp", "cookies", "ai"]`). Enforced for direct calls and `hba run`. |
+| `content_boundaries` | `HBA_CONTENT_BOUNDARIES` | `false` | Wrap untrusted page-derived output in random-nonce boundary markers (`<<<HBA_UNTRUSTED_CONTENT_...>>>`). Same as `--boundaries`. `HBA_CONTENT_BOUNDARIES` accepts `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off` and errors on unrecognized values. |
 | `idle_minutes` | | `30` | The daemon exits after this many minutes with no command running; `0` keeps it running. In approval mode it stays while it holds a connection or a request awaiting Allow, since a new daemon means a new dialog. A session with no command for this long ends like `hba close --keep`: its tabs stay open, leave the `hba` group and become yours. While the file does not load, the default applies. Tabs stay open either way. |
 | `tab_groups` | | `true` | Put agent tabs in a tab group titled `hba`, one per window, so you see where agents work; a tab leaves it when its session closes, releases or ends it, and the group goes with its last tab. Needs hba's extension, written to `$XDG_DATA_HOME/hba/extension`: `hba` loads it into the browser's last-used profile itself (until the browser restarts); other profiles need it loaded once by hand with Load unpacked, and `hba` says so the first time. `false` turns grouping off. |
 | `[aliases]` | | | Short profile names: `work = "Client Work"` makes `-p work` pick that profile. |
 | `[workspaces]` | | | Directory to profile rules for new tabs. Keys must be absolute directories or start with `~/`. The longest matching directory wins; matching is by whole path components. |
 | | `HBA_CONFIG` | `$XDG_CONFIG_HOME/hba/config.toml` | The config file. When set, the file must exist. |
-| | `HBA_CDP` | discovery | A `ws://` DevTools URL to use instead of discovering and verifying the browser's endpoint. |
+| | `HBA_CDP` | discovery | A loopback `ws://` DevTools URL to use instead of discovering and verifying the browser's endpoint (`localhost`, `127.0.0.1`, or `::1`; process owner is not verified). |
+| | `HBA_AI_BIN` | auto | Path to the optional `hba-ai` add-on executable invoked by `hba ai`. Configured separately via `$XDG_CONFIG_HOME/hba/ai.toml` and `HBA_AI_TIER`, `HBA_AI_MODEL`, `HBA_AI_DECIDE_MODEL`. |
 | | `HBA_SESSION` | project directory name | Default for `-s`: the git root's name, else the working directory's. 1–48 characters of `A-Z a-z 0-9 . _ -`. |
 | | `HBA_PROFILE` | | Default for `-p`. |
 | | `HBA_TRACE` | off | `1` writes per-command timings to the daemon log. Lines name the command, never its arguments. |
@@ -88,7 +89,7 @@ debugging comes on in one of two ways:
   altogether, so do not set it there. `chrome-flags.conf` reaches every Chrome start, so pass the
   flag on the command line of a Chrome with a separate `--user-data-dir` instead.
 - **Approval mode.** "Allow remote debugging for this browser instance" at
-  `chrome://inspect/#remote-debugging` (Brave: `brave://inspect/#remote-debugging`), with no flag.
+  `chrome://inspect/#remote-debugging` (Brave: `brave://inspect/#remote-debugging`, Edge: `edge://inspect/#remote-debugging`), with no flag.
   The browser listens on a loopback port it writes to `DevToolsActivePort`, and asks its user to
   allow each new connection in an "Allow remote debugging?" dialog in its last used window.
   Chrome shows these dialogs one at a time, oldest first, and a dialog stays when its request goes
@@ -99,7 +100,7 @@ debugging comes on in one of two ways:
   wait for the same request instead of opening dialogs of their own. While `hba` is connected,
   Chrome shows its "Chrome is being controlled by automated test software" bar; that is
   expected. In this mode the daemon does not exit for idleness, so you are asked again only when
-  a new daemon starts (after an update, a change of `HBA_*` variables or `hba daemon stop`) or
+  a new daemon starts (after an update, a change of `HBA_*`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, or `HOME` variables, or `hba daemon stop`) or
   the browser restarts. A daemon that has to exit while its request is unanswered waits up to a
   minute for the answer first; if none comes, the next daemon's error says that the first dialog
   connects nothing (Cancel it, then Allow the next). This is the only way to drive Chrome's own
@@ -114,8 +115,8 @@ never do.
 `$XDG_RUNTIME_DIR/hba/` holds the daemon socket (`hba.sock`), its lock, its log (`daemon.log`) and
 `state.json` (sessions, their tabs and which browser context is which profile). They are recreated
 as needed; deleting the directory while no daemon runs resets every session. A `state.json` that
-cannot be read is renamed to `state.json.damaged` and the daemon starts empty; no listed tab is
-closed. A `daemon.log` over 1 MiB is moved to `daemon.log.old` when a daemon starts. `files/` holds
+cannot be read is renamed to `state.json.damaged` (without overwriting an existing backup) and the daemon starts empty; no listed tab is
+closed. A `daemon.log` over 1 MiB is moved to `daemon.log.old` when a daemon starts. `abandoned-approval` records an unanswered approval-mode dialog across daemon restarts. `files/` (mode 0700) holds
 what commands write for you (screenshots, PDFs, HARs, traces, heap snapshots); entries older than
 a day are deleted when a daemon starts and whenever a new one is written. Without
 `XDG_RUNTIME_DIR`, `$TMPDIR/hba-UID` (`/tmp/hba-UID` by default) is used, and it must be a private

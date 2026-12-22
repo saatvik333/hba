@@ -812,10 +812,11 @@ async fn grab_view(
                         }
                         Err(error) => failure = Some(error),
                     }
-                    if grabs.is_empty()
-                        && let Some(error) = failure.take()
-                    {
-                        return Err(error.context("grabbing the tab's view"));
+                    if grabs.is_empty() {
+                        if let Some(error) = failure.take() {
+                            return Err(error.context("grabbing the tab's view"));
+                        }
+                        break;
                     }
                 }
                 () = &mut again => break,
@@ -887,13 +888,13 @@ async fn labels(page: &Arc<Page>) -> Result<Vec<Label>> {
     let mut labels = Vec::new();
     for (seq, refs) in by_frame {
         let Some(frame) = page.frame_by_seq(seq) else { continue };
-        let world = page.world(&frame).await?;
+        let Ok(world) = page.world(&frame).await else { continue };
         let refs = [Arg::Value(json!(refs))];
         let (boxes, origin) =
             tokio::join!(page.call(&world, BOXES, &refs), crate::actions::viewport_origin(page, &frame));
+        let (Ok(boxes), Ok(origin)) = (boxes, origin) else { continue };
         let boxes: Vec<(String, f64, f64, f64, f64)> =
-            serde_json::from_value(boxes?).context("reading the boxes of the elements")?;
-        let origin = origin?;
+            serde_json::from_value(boxes).context("reading the boxes of the elements")?;
         labels.extend(boxes.into_iter().map(|(reference, x, y, width, height)| Label {
             reference,
             rect: Rect { x: x + origin.0, y: y + origin.1, width, height },

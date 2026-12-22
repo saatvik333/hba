@@ -1,6 +1,6 @@
 ---
 name: hba
-description: "Use the user's own running browser (Helium, Chrome or Brave), signed in to their accounts, from the shell: open pages, read them, click and fill forms, manage tabs, take screenshots, read the console, network and performance data, and develop extensions (load, reload, logs, errors, popup, storage). Use it for any browser task that needs real interaction, the user's logins, or Chromium DevTools."
+description: "Use the user's own running Chromium browser (Helium, Chrome, Chromium, Brave, Edge, Vivaldi, or Opera), signed in to their accounts, from the shell: open pages, read them, click and fill forms, manage tabs, take screenshots, read the console, network and performance data, and develop extensions (load, reload, logs, errors, popup, storage). Use it for any browser task that needs real interaction, the user's logins, or Chromium DevTools."
 ---
 
 # hba: the user's own browser, from the shell
@@ -63,7 +63,7 @@ checks). `click`, `fill` and `press` take `-d` for a snapshot diff.
   `.localhost`/`.test`, files, extensions); on websites capturing is detectable, so start it with
   `hba console --on`.
 - `hba net [--failed] [--filter api]`, `net show 12`, `net body 12 [-o file]`, `net block '*ads*'`,
-  `net mock '*/api/user' --body '{"name":"x"}'`, `net unroute`, `net har start` … `net har stop f.har`.
+  `net mock '*/api/user' --body '{"name":"x"}'`, `net unroute`, `net clear`, `net har start` … `net har stop f.har`.
 - `hba perf metrics|vitals`, `perf trace start` … `perf trace stop t.json`, `perf profile start|stop`,
   `perf heap`, `perf coverage start|stop`.
 - `hba shot [path] [--full] [-e e5] [-a] [--diff BASELINE]` (`-a` labels refs; `--diff` highlights changes), `hba pdf`. Shots work with the
@@ -77,7 +77,7 @@ checks). `click`, `fill` and `press` take `-d` for a snapshot diff.
 
 ## Extension development
 - `hba ext` lists extensions; `hba ext load ./dist` installs an unpacked one (until the browser
-  restarts). EXT below is an id, name or directory.
+  restarts). `ext rm EXT` removes an unpacked one. EXT below is an id, name or directory.
 - `ext reload EXT`, `ext errors EXT`, `ext logs EXT` (capture starts on first call),
   `ext eval EXT 'await chrome.storage.local.get()'`, `ext storage EXT local set key '{"a":1}'`,
   `ext sw EXT stop|start`.

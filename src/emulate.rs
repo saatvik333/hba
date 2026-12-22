@@ -156,7 +156,10 @@ impl State {
                 self.metrics = source.metrics;
                 self.device.clone_from(&source.device);
             }
-            Group::Agent => self.user_agent.clone_from(&source.user_agent),
+            Group::Agent => {
+                self.user_agent.clone_from(&source.user_agent);
+                self.device.clone_from(&source.device);
+            }
             Group::Locale => self.locale.clone_from(&source.locale),
             Group::Timezone => self.timezone.clone_from(&source.timezone),
             Group::Geolocation => self.geolocation.clone_from(&source.geolocation),

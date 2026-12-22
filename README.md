@@ -49,13 +49,13 @@
     </td>
     <td width="50%" valign="top">
       <b>Fast execution, lean context</b><br>
-      A warm daemon keeps one DevTools WebSocket open. Reads take 2 to 3 ms, <code>snap -i -c</code> cuts interactive trees by 45%, <code>read</code> cuts full snapshots by 81%, and <code>--no-settle</code> drops <code>fill</code> to 5 ms and <code>click</code> to 49 ms.
+      A warm daemon keeps one DevTools WebSocket open. Reads take 2 to 4 ms, <code>snap -i -c</code> cuts interactive trees by 45%, <code>read</code> cuts full snapshots by 81%, and <code>--no-settle</code> drops <code>fill</code> to 5 ms and <code>click</code> to 49 ms (measured on v0.3.0).
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
       <b>Human input, zero page globals</b><br>
-      Actions dispatch trusted CDP events with curved mouse paths, off-center targets, and human keystroke timing on websites. Playwright's pinned page engine runs in an isolated world with <code>Runtime.enable</code> off by default.
+      Actions dispatch trusted CDP events with curved mouse paths, off-center targets, and human keystroke timing on websites. Playwright's pinned page engine runs in an isolated world with <code>Runtime.enable</code> off by default on websites (auto-enabled on local pages).
     </td>
     <td width="50%" valign="top">
       <b>Full DevTools and extension workbench</b><br>

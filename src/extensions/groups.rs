@@ -39,6 +39,8 @@ const ID: &str = "nocpjggjieaipppbhonnamkffkappnmn";
 
 /// Longest wait for the extension's service worker to start.
 const WORKER_WAIT: Duration = Duration::from_secs(2);
+/// Longest evaluation timeout for multi-tab group/sweep/ungroup calls.
+const EVAL_WAIT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(20);
 
 /// Profiles (by directory) found without the helper, for one browser connection.
@@ -98,13 +100,17 @@ pub async fn add(
         if should_skip(known, current) {
             return Ok(None);
         }
-        let Some(worker) = find(browser, via, &context, &profile).await? else {
-            browser
-                .tab_groups
-                .lock()
-                .expect("tab groups lock")
-                .insert(profile.clone(), Skip::UntilChanged(current.0, current.1));
-            return if known.is_some() { Ok(None) } else { hint(browser, &profile).map(Some) };
+        let worker = match find(browser, via, &context, &profile).await {
+            Ok(Some(worker)) => worker,
+            Ok(None) => {
+                browser
+                    .tab_groups
+                    .lock()
+                    .expect("tab groups lock")
+                    .insert(profile.clone(), Skip::UntilChanged(current.0, current.1));
+                return if known.is_some() { Ok(None) } else { hint(browser, &profile).map(Some) };
+            }
+            Err(error) => return Err(error),
         };
         browser.tab_groups.lock().expect("tab groups lock").remove(&profile);
         worker
@@ -189,7 +195,15 @@ async fn call(browser: &Arc<Browser>, worker: &TargetInfo, calls: &[(&str, &[Str
     }
     let code = format!("(async (hba) => {{ {body}}})({SCRIPT})");
     let lease = debugger::single_use(browser, worker, Kind::Worker).await?;
-    let called = crate::page::evaluate_on(&browser.cdp, &lease.session, None, &code, false, WORKER_WAIT).await;
+    let called = crate::page::evaluate_on(
+        &browser.cdp,
+        &lease.session,
+        None,
+        &code,
+        false,
+        EVAL_WAIT.max(Duration::from_secs(calls.iter().map(|(_, p)| p.len() as u64).sum::<u64>())),
+    )
+    .await;
     lease.end().await;
     called.map(drop)
 }
@@ -240,20 +254,38 @@ async fn page_target(browser: &Browser, tab: &str) -> Result<Option<String>> {
 /// there: not installed, or installed into the profile the browser used last since `Local State`
 /// was written.
 async fn find(browser: &Browser, via: &Page, context: &str, profile: &str) -> Result<Option<TargetInfo>> {
-    if !has_extension(browser, profile).await? {
+    let mut installed = has_extension(browser, profile).await?;
+    if !installed {
         if browser.profiles()?.default_dir() != profile {
             return Ok(None);
         }
         if let Err(error) = load(browser).await {
-            // Only cache `Never` when the browser refuses the Extensions domain itself.
             let msg = format!("{error:#}").to_ascii_lowercase();
+            if msg.contains("is turned off") {
+                let current = prefs_mtimes(&browser.config().user_data_dir.join(profile));
+                browser
+                    .tab_groups
+                    .lock()
+                    .expect("tab groups lock")
+                    .insert(profile.to_owned(), Skip::UntilChanged(current.0, current.1));
+                return Ok(None);
+            }
+            // Only cache `Never` when the browser refuses the Extensions domain itself.
             if msg.contains("wasn't found") || msg.contains("not allowed") || msg.contains("unsupported") {
                 browser.tab_groups.lock().expect("tab groups lock").insert(profile.to_owned(), Skip::Never);
             }
             return Err(error);
         }
+        installed = true;
     }
-    wake(browser, via, context).await
+    match wake(browser, via, context).await {
+        Ok(None) if installed => {
+            anyhow::bail!(
+                "hba's tab-group extension is installed in {profile:?}, but its service worker did not wake in time"
+            )
+        }
+        other => other,
+    }
 }
 
 /// How to install the helper in `profile` by hand.

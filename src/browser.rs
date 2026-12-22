@@ -202,8 +202,9 @@ impl Browser {
             browser.on_event(&event);
         }
         if let Some(browser) = browser.upgrade() {
-            for page in browser.pages.lock().expect("pages lock").drain() {
-                page.1.mark_detached();
+            let drained: Vec<_> = browser.pages.lock().expect("pages lock").drain().map(|(_, p)| p).collect();
+            for page in drained {
+                page.mark_detached();
             }
         }
     }

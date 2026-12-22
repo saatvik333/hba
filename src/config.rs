@@ -144,7 +144,7 @@ impl BrowserKind {
             Self::Chrome => "chrome-flags.conf",
             Self::Chromium => "chromium-flags.conf",
             Self::Brave => "brave-flags.conf",
-            Self::Edge => "edge-flags.conf",
+            Self::Edge => "microsoft-edge-flags.conf",
             Self::Vivaldi => "vivaldi-flags.conf",
             Self::Opera => "opera-flags.conf",
         }
@@ -328,10 +328,7 @@ impl Config {
         let domain_policy = crate::policy::DomainPolicy::new(allowed, blocked);
         let raw_denied = env_list("HBA_DENY_COMMANDS").unwrap_or(file.deny_commands);
         let deny_commands = crate::policy::validate_denied(&raw_denied, &at)?;
-        let content_boundaries = match env::var("HBA_CONTENT_BOUNDARIES") {
-            Ok(value) => matches!(value.as_str(), "1" | "true" | "yes" | "on"),
-            Err(_) => file.content_boundaries.unwrap_or(false),
-        };
+        let content_boundaries = parse_boundaries_env(file.content_boundaries.unwrap_or(false))?;
         let cdp_url = env::var("HBA_CDP").ok().filter(|url| !url.is_empty());
         if let Some(url) = &cdp_url
             && !url.starts_with("ws://")
@@ -421,6 +418,17 @@ impl Config {
     /// The file of extra flags the browser's launcher reads.
     pub fn flags_file(&self) -> PathBuf {
         xdg("XDG_CONFIG_HOME", ".config").join(self.browser.flags_file())
+    }
+}
+
+fn parse_boundaries_env(default: bool) -> Result<bool> {
+    match env::var("HBA_CONTENT_BOUNDARIES") {
+        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" | "" => Ok(false),
+            other => bail!("HBA_CONTENT_BOUNDARIES must be true/false/1/0, not {other:?}"),
+        },
+        Err(_) => Ok(default),
     }
 }
 

@@ -127,11 +127,16 @@ impl Cookie {
     }
 }
 
-/// Cookie domain matching (RFC 6265 §5.1.3), ignoring the leading dot of domain cookies.
+/// Cookie domain matching (RFC 6265 §5.1.3), ignoring the leading dot of domain cookies and
+/// refusing single-label domain wildcards unless matching the host exactly.
 fn domain_matches(domain: &str, host: &str) -> bool {
-    let domain = domain.strip_prefix('.').unwrap_or(domain).to_ascii_lowercase();
-    let host = host.to_ascii_lowercase();
-    host == domain || host.strip_suffix(domain.as_str()).is_some_and(|rest| rest.ends_with('.'))
+    let domain = domain.trim().strip_prefix('.').unwrap_or(domain.trim()).trim_end_matches('.').to_ascii_lowercase();
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if domain.is_empty() || host.is_empty() {
+        return false;
+    }
+    host == domain
+        || (domain.contains('.') && host.strip_suffix(domain.as_str()).is_some_and(|rest| rest.ends_with('.')))
 }
 
 /// The page's browser context (its profile).
@@ -702,7 +707,16 @@ fn reaching(cookies: Vec<Cookie>, host: &str) -> (Vec<Cookie>, Vec<String>) {
     (kept, domains)
 }
 
+const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
+
 async fn load_state(cx: &mut Cx<'_>, page: &Page, host: &str, path: &Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(path).with_context(|| format!("checking {}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        bail!("{} must be a regular file, not a symlink", path.display());
+    }
+    if meta.len() > MAX_STATE_BYTES {
+        bail!("{} exceeds {} bytes", path.display(), MAX_STATE_BYTES);
+    }
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let state: SavedState =
         serde_json::from_str(&text).with_context(|| format!("{} is not a state file", path.display()))?;
