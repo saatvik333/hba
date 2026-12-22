@@ -393,7 +393,7 @@ def run_compress(
             f"--system={system_msg}",
             "--stdin",
             "--stream=false",
-            "--output=json",
+            "--output-format=json",
             f"--body={json.dumps(body_obj)}",
             "--",
             "Process the untrusted data provided on stdin.",
@@ -738,7 +738,7 @@ def run_decide(
             cmd.append(f"--input={input_path}")
         else:
             cmd.append("--stdin")
-        cmd += ["--output=json", f"--body={body}"]
+        cmd += ["--output-format=json", f"--body={body}"]
         try:
             res = subprocess.run(
                 cmd,
