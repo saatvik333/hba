@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-22
+
+### Added
+- Optional `hba ai` client-side dispatcher and stdlib-only `addons/hba-ai/` Gemini add-on (free-tier-first `gemini-4-helium` compression and `gemini-decision-2` state gates).
+- Python syntax and unit-test checks for `addons/hba-ai` in CI, plus tag-vs-`Cargo.toml` version verification in the release workflow.
+- Live domain-policy redirect and link-click interception test in `tests/live.rs`.
+
+### Security
+- Canonicalized `DomainPolicy` parsing (`blob:`/`view-source:` unwrap, IPv4/IPv6/punycode normalization), pre-`prepare()` policy attachment, fail-closed `routes::apply_locked` and `Config::load()`, and policy checks on `history`, `reload`, `cookies --url`, and `perms grant --origin`.
+- Hardened IPC, endpoint, and artifact paths: `XDG_RUNTIME_DIR` 0700/ownership validation, `0600` socket + `peer_cred()` UID checks, loopback-only `HBA_CDP`, `--user-data-dir` cross-check, NUL-aware `switches()` parsing, `0600`/`0700` private permissions and symlink checks across locks/logs/artifacts/downloads/state, and CSPRNG 128-bit untrusted content boundary markers.
+- Hardened `hba ai`: strict `ai.toml` validation, absolute-path/ownership/writability checks in `src/addon.rs`, `--` and `--flag=value` argument separation, bounded UTF-8 stdin/timeout handling, JSON shape/error validation, `$XDG_RUNTIME_DIR` temp screenshots with `SIGTERM` cleanup, and suppressed secret echoing on `fill --env` and password inputs.
+
+### Fixed
+- Resolved high- and medium-severity concurrency/lifecycle issues: `close_all_gate` AB-BA deadlock prevention, tracked `Undo::finish()` and browser relaunch background tasks, `Frame.generation` and prerender adoption guards, `permissions_gate` serialization, atomic private writes for PDFs/traces/HARs/heap snapshots, `InputGuard` release paths, detached-frame subtree cleanup, `console::reconsider` on failed `console --on`, `har_stop()` error accounting, and `groups.rs` sweep/timeout/disable handling.
+- Incorporated source-tree digest into `HBA_BUILD_ID` (`build.rs`) and aligned Edge flags filename (`microsoft-edge-flags.conf`), `docs/configuration.md`, `docs/architecture.md`, `SECURITY.md`, `AGENT-SETUP.md`, `README.md`, `addons/hba-ai/README.md`, and `skill/SKILL.md`.
+
 ## [0.3.1] - 2026-12-22
 
 ### Added
